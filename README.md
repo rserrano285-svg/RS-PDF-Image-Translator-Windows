@@ -1,5 +1,7 @@
 # PDF Image Translator
 
+Versión actual: **V4** (historial en [CHANGELOG.md](CHANGELOG.md)).
+
 App de escritorio (Windows, via Electron) que traduce textos de PDF e imágenes manteniendo el formato original.
 
 - **PDF**: extrae el texto de cada página con `pdf.js` y lo traduce; genera un PDF nuevo con el texto traducido (páginas del mismo tamaño).
@@ -63,7 +65,7 @@ Esta app es gratuita y de código abierto. Si te ahorra tiempo, puedes apoyar el
 
 ## Versiones
 
-La versión actual está documentada en [CHANGELOG.md](CHANGELOG.md) y en las notas de release del repositorio.
+El historial de cambios está en [CHANGELOG.md](CHANGELOG.md) y en las notas de release del repositorio.
 
 ### Colores y formato conservados en imágenes
 

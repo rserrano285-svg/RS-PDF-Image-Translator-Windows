@@ -1,6 +1,6 @@
 # Changelog — PDF Image Translator Windows
 
-Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. El número de versión de `package.json` sigue el mismo orden (0.4.4).
+Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V4**. `package.json` mantiene `0.4.22` solo por requisito técnico de npm.
 
 ## Mejora — Selector de idioma de origen con el mismo estilo (2026-12-03)
 
