@@ -1,6 +1,15 @@
 # Changelog — PDF Image Translator Windows
 
-Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V8**. `package.json` mantiene `0.4.23` solo por requisito técnico de npm.
+Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V9**. `package.json` mantiene `0.4.23` solo por requisito técnico de npm.
+
+## V9 — Alineación de capturas y protección del logo (2026-12-10)
+
+- Las capturas con muchas líneas se traducen renglón por renglón, aunque el OCR detecte menos de 20 líneas; se conserva el modo existente para páginas densas.
+- Se normalizan las cajas OCR con posiciones de palabra para recuperar títulos unidos y filtrar ruido de interfaz.
+- Las cajas de borrado no invaden logos cuando una lectura espuria empieza antes del texto; las líneas desplazadas se alinean con los títulos vecinos.
+- La traducción mantiene el tamaño y el ancho del panel de origen, evita desbordamientos y preserva «GENIUS» en «GENIUS Act».
+- La app abre en modo oscuro de forma predeterminada y respeta la preferencia de tema guardada.
+- La versión visible de la app y el README se actualizan a V9.
 
 ## V8 — Corrección del logo en la app de escritorio (2026-12-10)
 

@@ -11,6 +11,14 @@ function loadImage(blob: Blob): Promise<HTMLImageElement> {
   });
 }
 
+export function shouldUseLineBlocks(lines: OcrWord[], height: number, minimumLines = 12): boolean {
+  if (height <= 0 || lines.length < minimumLines) return false;
+  const typicalHeight = medianOf(lines.map((line) => line.h));
+  const top = Math.min(...lines.map((line) => line.y0));
+  const bottom = Math.max(...lines.map((line) => line.y1));
+  return typicalHeight <= height * 0.05 && bottom - top >= height * 0.3;
+}
+
 interface Color {
   r: number;
   g: number;
@@ -26,6 +34,11 @@ interface WordLine {
   h: number;
   maxH: number;
   lines?: Array<{ x: number; x1: number }>;
+  drawX?: number;
+}
+
+interface NormalizedOcrLine extends OcrWord {
+  drawX?: number;
 }
 
 /** 'center' si las líneas del párrafo están centradas (bordes izquierdos distintos, centros iguales). */
@@ -290,7 +303,7 @@ export function mergeOverlappingParagraphs(paragraphs: WordLine[]): WordLine[] {
   return out;
 }
 
-export function preserveTextLineBlocks(words: OcrWord[]): WordLine[] {
+export function preserveTextLineBlocks(words: NormalizedOcrLine[]): WordLine[] {
   return words.map((word) => ({
     items: [word],
     x: word.x,
@@ -300,6 +313,7 @@ export function preserveTextLineBlocks(words: OcrWord[]): WordLine[] {
     h: word.h,
     maxH: word.h,
     lines: [{ x: word.x, x1: word.x + word.w }],
+    drawX: word.drawX,
   }));
 }
 
@@ -593,6 +607,100 @@ interface ScaledOcr {
   words: OcrWord[];
 }
 
+export function normalizeOcrLines(lines: OcrLine[], words: OcrWord[]): NormalizedOcrLine[] {
+  const grouped = lines.map(() => [] as OcrWord[]);
+  for (const word of words) {
+    if (word.h < 8 || (word.confidence ?? 100) < 15 || !/[\p{L}\p{N}]/u.test(word.str)) continue;
+    const center = (word.y0 + word.y1) / 2;
+    let closestIndex = -1;
+    let closestDistance = Infinity;
+    lines.forEach((line, index) => {
+      const overlap = Math.min(line.y + line.h, word.y1) - Math.max(line.y, word.y0);
+      const distance = Math.abs(line.y + line.h / 2 - center);
+      if (overlap > 0 && distance < closestDistance) {
+        closestIndex = index;
+        closestDistance = distance;
+      }
+    });
+    if (closestIndex >= 0) grouped[closestIndex].push(word);
+  }
+
+  const normalized = lines.map((line, index) => {
+    const assigned = grouped[index].sort((a, b) => a.x - b.x);
+    if (!assigned.length) {
+      return { str: line.str, x: line.x, y0: line.y, y1: line.y + line.h, w: line.w, h: line.h, confidence: 100 };
+    }
+
+    const medianHeight = medianOf(assigned.map((word) => word.h));
+    const cleaned = assigned.filter((word) =>
+      !(
+        word.str.length <= 2 &&
+        !/\p{N}/u.test(word.str) &&
+        (word.confidence ?? 100) < 80 &&
+        word.h < medianHeight * 0.85
+      )
+    );
+    const retained = cleaned.length ? cleaned : assigned;
+    const first = retained[0];
+    const last = retained[retained.length - 1];
+    const wordText = splitOcrVerbWords(retained.map((word) => word.str).join(' ').replace(/\s+([,.;:!?])/g, '$1'));
+    const sourceTokens = line.str.split(/\s+/).filter((token) => /[\p{L}\p{N}]/u.test(token));
+    const sourceText = splitOcrVerbWords(sourceTokens.join(' ').replace(/\s+([,.;:!?])/g, '$1'));
+    const text = sourceTokens.length > assigned.length ? sourceText : wordText;
+    const y0 = Math.min(...retained.map((word) => word.y0));
+    const y1 = Math.max(...retained.map((word) => word.y1));
+    const firstReliable = retained.find((word) => (word.confidence ?? 100) >= 60);
+    const leftNoise = line.x < first.x - Math.max(24, medianHeight * 1.5);
+    const drawX =
+      leftNoise
+        ? first.x
+        : firstReliable &&
+            first.x < firstReliable.x - Math.max(24, medianHeight * 1.5) &&
+            (first.confidence ?? 100) < 45
+          ? firstReliable.x
+          : undefined;
+    const boxX = drawX ?? first.x;
+    return {
+      str: text,
+      x: boxX,
+      y0,
+      y1,
+      w: last.x + last.w - boxX,
+      h: medianOf(retained.map((word) => word.h)),
+      confidence: 100,
+      drawX,
+    };
+  });
+
+  const typicalHeight = medianOf(normalized.map((line) => line.h));
+  return normalized.map((line, index) => {
+    if (line.drawX === undefined) return line;
+    const peers = normalized.filter(
+      (peer, peerIndex) =>
+        peerIndex !== index &&
+        Math.abs((peer.y0 + peer.y1) / 2 - (line.y0 + line.y1) / 2) <= typicalHeight * 4 &&
+        Math.abs(peer.x - line.x) <= typicalHeight * 3
+    );
+    const anchors = new Map<number, number[]>();
+    for (const peer of peers) {
+      const key = Math.round(peer.x / 8) * 8;
+      anchors.set(key, [...(anchors.get(key) ?? []), peer.x]);
+    }
+    const repeatedAnchor = Array.from(anchors.entries())
+      .filter(([, values]) => values.length >= 2)
+      .sort((a, b) => b[1].length - a[1].length)[0];
+    if (!repeatedAnchor) return line;
+    const anchor = medianOf(repeatedAnchor[1]);
+    if (Math.abs(anchor - line.x) > typicalHeight * 2.5) return line;
+    const right = line.x + line.w;
+    return { ...line, x: anchor, w: right - anchor, drawX: anchor };
+  });
+}
+
+function splitOcrVerbWords(text: string): string {
+  return text.replace(/\b([A-Z][a-z]{2,})([A-Z][a-z]{3,}(?:ing|ed))\b/g, '$1 $2');
+}
+
 /** OCR con la imagen ampliada (hasta 1600 px de ancho) y coordenadas devueltas a la escala original. */
 async function ocrAtScale(
   canvas: HTMLCanvasElement,
@@ -808,6 +916,16 @@ export function isHandleOrBrand(text: string): boolean {
 function isUrlLine(text: string): boolean {
   return /(?:https?:\/\/|www\.)/iu.test(text)
     || /\b[\p{L}\d.-]+\.(?:com|net|org|io|app)\b/iu.test(text);
+}
+
+function isSocialMetadataLine(text: string): boolean {
+  return /@\S+/u.test(text) && (
+    /\b\d+\s?[smhdw]\b/iu.test(text) || text.trim().split(/\s+/).length <= 8
+  );
+}
+
+function isScreenshotMarker(text: string): boolean {
+  return /^ALT(?:\s+\S+){0,3}$/iu.test(text.trim());
 }
 
 function medianOf(values: number[]): number {
@@ -1072,7 +1190,13 @@ export async function translateImageToCanvas(
     relaxed = false,
     accept?: (text: string) => boolean,
     sampleCtx: CanvasRenderingContext2D = ctx,
-    options: { preserveLineBlocks?: boolean; translatedLines?: string[] } = {}
+    options: {
+      preserveLineBlocks?: boolean;
+      translatedLines?: string[];
+      centeredLineIndices?: Set<number>;
+      fontSizeFactor?: number;
+      boldLineHeight?: number;
+    } = {}
   ): Promise<void> => {
     const paragraphs = options.preserveLineBlocks
       ? preserveTextLineBlocks(wordList)
@@ -1161,6 +1285,10 @@ export async function translateImageToCanvas(
           // Se normaliza (la "ñ" puede venir descompuesta) y se quitan caracteres invisibles.
           let out = segment.out.normalize('NFC').replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\u00a0/g, ' ');
           if (/\brigged\b/i.test(segment.text)) out = out.replace(/\b(?:amparad|amaparad)([oa])s?\b/gi, 'amañad$1');
+          if (/\bGENIUS Act\b/i.test(segment.text)) {
+            out = out.replace(/\bgenio\b/gi, 'GENIUS').replace(/(\.\s*)el\b/i, '$1El');
+          }
+          if (/^\s*Rule\s+Implementing\s*$/i.test(segment.text)) out = 'Regla para implementar';
           // Fechas y horas: "28 de noviembre" -> "28 nov", "a.m." -> "AM", "(hora del Pacífico)" -> "PT".
           if (/\d{1,2}:\d{2}/.test(segment.text)) {
             out = out
@@ -1194,10 +1322,16 @@ export async function translateImageToCanvas(
       // El texto en español puede usar un poco más de ancho, pero siempre dentro del marco de la imagen.
       const cxPara = (p.x + p.x1) / 2;
       const centeredLine = options.preserveLineBlocks && Math.abs(cxPara - canvas.width / 2) <= canvas.width * 0.08;
-      const align = centeredLine ? 'center' : alignOf(p);
-      const marginRight = Math.min(p.x, 24);
+      const lineIsCentered = options.centeredLineIndices
+        ? options.centeredLineIndices.has(paragraphIndex)
+        : centeredLine;
+      const align = lineIsCentered ? 'center' : alignOf(p);
+      const textX = p.drawX ?? p.x;
+      const marginRight = Math.min(textX, 24);
       const paraW = Math.max(24, p.x1 - p.x);
-      let availW = Math.max(paraW, canvas.width - p.x - marginRight);
+      let availW = options.preserveLineBlocks
+        ? Math.min(paraW * 1.15, canvas.width - textX)
+        : Math.max(paraW, canvas.width - textX - marginRight);
       // Texto centrado: se centra la traducción en el mismo eje, con hasta 15% más de ancho.
       const centeredW = Math.max(paraW, Math.min(paraW * 1.15, 2 * (Math.min(cxPara, canvas.width - cxPara) - 16)));
       const rightNeighbor = paragraphs
@@ -1219,15 +1353,21 @@ export async function translateImageToCanvas(
       }
 
       const headline = upper && p.h >= 26;
+      const bold = options.boldLineHeight === undefined
+        ? p.h >= 24 || (!!options.preserveLineBlocks && upper)
+        : upper || (
+            p.h >= options.boldLineHeight &&
+            segments.every((segment) => luminance(segment.color) >= 0.65)
+          );
       jobs.push({
         boxX, boxY, boxW, boxH,
         textTop: p.y0,
         textMaxH: Math.min(paraH + p.maxH, canvas.height - p.y0 - 2),
         textMaxH1: Math.min(paraH * 1.12, canvas.height - p.y0 - 2),
         singleLine: paraH <= p.h * 1.6,
-        base: Math.max(9, p.h * 1.2),
-        font: headline ? FONT_HEADLINE : (s) => FONT_NORMAL(s, p.h >= 24 || (!!options.preserveLineBlocks && upper)),
-        textX: align === 'center' ? cxPara - centeredW / 2 : p.x,
+        base: Math.max(9, p.h * (options.fontSizeFactor ?? 1.2)),
+        font: headline ? FONT_HEADLINE : (s) => FONT_NORMAL(s, bold),
+        textX: align === 'center' ? cxPara - centeredW / 2 : textX,
         textW: align === 'center' ? centeredW : availW,
         align,
         lineFactor: align === 'center' ? Math.min(1.3, Math.max(1.1, (paraH / Math.max(1, p.lines?.length ?? 1)) / Math.max(1, p.h * 1.05))) : 1.1,
@@ -1267,15 +1407,37 @@ export async function translateImageToCanvas(
     });
   };
 
-  const normalLineWords: OcrWord[] = normal.lines.map((line) => ({
-    str: line.str,
-    x: line.x,
-    y0: line.y,
-    y1: line.y + line.h,
-    w: line.w,
-    h: line.h,
-    confidence: 100,
-  }));
+  const normalLineWords = normalizeOcrLines(normal.lines, normal.words);
+  const socialScreenshot = normalLineWords.some((word) => isSocialMetadataLine(word.str));
+  if (shouldUseLineBlocks(normalLineWords, canvas.height, socialScreenshot ? 6 : 12)) {
+    const linesForTranslation = normalLineWords.map((word) =>
+      isUrlLine(word.str) || isSocialMetadataLine(word.str) || isScreenshotMarker(word.str) ? '' : word.str
+    );
+    const translatedLines = await translateLines(linesForTranslation, to);
+    const lineHeight = medianOf(normalLineWords.map((word) => word.h));
+    await processWords(
+      normalLineWords,
+      false,
+      undefined,
+      sourceCtx,
+      {
+        preserveLineBlocks: true,
+        translatedLines,
+        ...(socialScreenshot
+          ? {
+              centeredLineIndices: new Set<number>(),
+              fontSizeFactor: 1,
+              boldLineHeight: lineHeight * 1.05,
+            }
+          : {}),
+      }
+    );
+    if (!translated.length) {
+      throw new Error('No se pudo traducir la imagen: no se encontró texto legible o la traducción no cambió el texto.');
+    }
+    return { canvas, text: translated.join('\n'), ocrText };
+  }
+
   const pageBackground = modeColor(sourceCtx, 0, 0, canvas.width, canvas.height);
   const isDenseTextDocument =
     normalLineWords.length >= 20 &&

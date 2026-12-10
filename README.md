@@ -1,6 +1,6 @@
 # PDF Image Translator
 
-Versión actual: **V8** (historial en [CHANGELOG.md](CHANGELOG.md)).
+Versión actual: **V9** (historial en [CHANGELOG.md](CHANGELOG.md)).
 
 App de escritorio (Windows, via Electron) que traduce textos de PDF e imágenes manteniendo el formato original.
 
