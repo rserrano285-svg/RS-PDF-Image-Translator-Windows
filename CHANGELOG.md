@@ -1,6 +1,24 @@
 # Changelog — PDF Image Translator Windows
 
-Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V5**. `package.json` mantiene `0.4.23` solo por requisito técnico de npm.
+Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V8**. `package.json` mantiene `0.4.23` solo por requisito técnico de npm.
+
+## V8 — Corrección del logo en la app de escritorio (2026-12-10)
+
+- Se corrigió la ruta del logo de marca para que cargue con la ruta relativa usada por el paquete de producción de Electron.
+- Se reemplazaron los metadatos de plantilla de Create React App por el nombre, idioma y descripción reales del producto.
+
+## V7 — Conservación del diseño de documentos densos (2026-12-10)
+
+- Las páginas con texto denso traducen los renglones detectados por OCR sin reagruparlos en párrafos, conservando el orden, la separación y las viñetas del original.
+- Se mantienen sin cambios las líneas que no deben traducirse, como enlaces y marcas.
+- Validado con `photo_2026-12-09_20-31-09.jpg`: mismo tamaño (732×1280), contenido hasta el mismo renglón inferior (757 px) y salida JPEG. El OCR sigue local y no se envían imágenes a servicios externos; la traducción conserva los proveedores existentes.
+- Pruebas enfocadas: 25/25; compilación de producción correcta.
+
+## V6 — Recuperación de titulares estilizados (2026-12-10)
+
+- Se agregaron pasadas locales de OCR para recuperar números decorativos y unir fragmentos de titulares como «114 OUT OF 115 CHARGES».
+- Se reconstruye «FOUND GUILTY OF» cuando el OCR confunde la primera palabra, y se reemplazan las detecciones parciales para borrar el texto inglés restante.
+- La mejora se validó con el póster de Manchester City; el escudo permanece intacto y la salida conserva JPEG. No se envían imágenes a servicios externos.
 
 ## V5 — Formatos de salida seguros y repositorio consolidado (2026-12-09)
 

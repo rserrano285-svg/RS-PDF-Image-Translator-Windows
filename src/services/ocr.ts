@@ -58,12 +58,17 @@ function toBlob(image: Blob | HTMLCanvasElement): Promise<Blob> {
 
 export async function ocrImage(
   image: Blob | HTMLCanvasElement,
-  options?: { psm?: string; source?: string }
+  options?: { psm?: string; source?: string; charWhitelist?: string }
 ): Promise<OcrResult> {
   const worker = await createWorker(ocrLanguages(options?.source ?? 'auto'));
   try {
     // psm '6' = un bloque de texto; ayuda con títulos de una o dos líneas.
-    if (options?.psm) await worker.setParameters({ tessedit_pageseg_mode: options.psm } as never);
+    if (options?.psm || options?.charWhitelist) {
+      await worker.setParameters({
+        ...(options.psm ? { tessedit_pageseg_mode: options.psm } : {}),
+        ...(options.charWhitelist ? { tessedit_char_whitelist: options.charWhitelist } : {}),
+      } as never);
+    }
     // En v7 hay que pedir explícitamente los bloques para obtener posiciones.
     const { data } = await worker.recognize(await toBlob(image), {}, { text: true, blocks: true });
     const lines: OcrLine[] = [];

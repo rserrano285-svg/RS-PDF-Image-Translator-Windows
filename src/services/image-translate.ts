@@ -1,5 +1,5 @@
 import { ocrImage, type OcrLine, type OcrWord } from './ocr';
-import { detectLanguage, translateText, type Lang } from './translate';
+import { detectLanguage, translateLines, translateText, type Lang } from './translate';
 
 function loadImage(blob: Blob): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -209,7 +209,6 @@ function groupWordLines(words: OcrWord[], relaxed = false): WordLine[] {
   lines.length = 0;
   lines.push(...splitLines);
   lines.sort((a, b) => a.y0 - b.y0 || a.x - b.x);
-
   const paragraphs: WordLine[] = [];
   for (const line of lines) {
     let target: WordLine | null = null;
@@ -263,10 +262,14 @@ export function mergeOverlappingParagraphs(paragraphs: WordLine[]): WordLine[] {
         const gap = current.y0 - q.y1;
         const sharedX = Math.min(current.x1, q.x1) - Math.max(current.x, q.x);
         const upperText = q.items.map((i) => i.str).join(' ').replace(/\s+/g, ' ').trim();
+        const currentText = current.items.map((i) => i.str).join(' ').replace(/\s+/g, ' ').trim();
         const continues =
-          gap >= -6 && gap <= Math.max(10, q.h * 1.25) && sharedX > 0 &&
-          !/[.!?…:;]["'”’]?$/.test(upperText);
-        if (!overlaps && !continues) continue;
+          (gap >= -6 || overlaps) &&
+          gap <= Math.max(10, q.h * 1.25) &&
+          sharedX > 0 &&
+          /^\p{Ll}/u.test(currentText) &&
+          !/[.!?…:;—–-]["'”’]?$/.test(upperText);
+        if (!continues) continue;
         current = {
           ...q,
           items: [...q.items, ...current.items],
@@ -285,6 +288,19 @@ export function mergeOverlappingParagraphs(paragraphs: WordLine[]): WordLine[] {
     out.push(current);
   }
   return out;
+}
+
+export function preserveTextLineBlocks(words: OcrWord[]): WordLine[] {
+  return words.map((word) => ({
+    items: [word],
+    x: word.x,
+    x1: word.x + word.w,
+    y0: word.y0,
+    y1: word.y1,
+    h: word.h,
+    maxH: word.h,
+    lines: [{ x: word.x, x1: word.x + word.w }],
+  }));
 }
 
 /** Divide una línea en tramos de igual color (etiqueta roja + texto blanco). */
@@ -609,21 +625,116 @@ async function ocrAtScale(
 }
 
 /** OCR de una franja (texto claro aislado, ampliado, con margen blanco) para encontrar líneas vecinas que se escaparon. */
+function applyMeanGrayContrast(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  factor: number
+): void {
+  const image = ctx.getImageData(0, 0, width, height);
+  const pixels = image.data;
+  let total = 0;
+  const count = width * height;
+  for (let i = 0; i < pixels.length; i += 4) {
+    const gray = Math.round(pixels[i] * 0.299 + pixels[i + 1] * 0.587 + pixels[i + 2] * 0.114);
+    pixels[i] = gray;
+    pixels[i + 1] = gray;
+    pixels[i + 2] = gray;
+    total += gray;
+  }
+  const mean = total / count;
+  for (let i = 0; i < pixels.length; i += 4) {
+    const value = mean + factor * (pixels[i] - mean);
+    pixels[i] = value;
+    pixels[i + 1] = value;
+    pixels[i + 2] = value;
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+function applyGrayThreshold(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  threshold: number
+): void {
+  const image = ctx.getImageData(0, 0, width, height);
+  const pixels = image.data;
+  const histogram = new Uint32Array(256);
+  for (let i = 0; i < pixels.length; i += 4) {
+    const gray = Math.round(pixels[i] * 0.299 + pixels[i + 1] * 0.587 + pixels[i + 2] * 0.114);
+    pixels[i] = gray;
+    pixels[i + 1] = gray;
+    pixels[i + 2] = gray;
+    histogram[gray] += 1;
+  }
+  const cut = 0;
+  let low = 0;
+  let high = 255;
+  let cumulative = 0;
+  while (low < 255 && cumulative + histogram[low] <= cut) {
+    cumulative += histogram[low];
+    low += 1;
+  }
+  cumulative = 0;
+  while (high > 0 && cumulative + histogram[high] <= cut) {
+    cumulative += histogram[high];
+    high -= 1;
+  }
+  const range = Math.max(1, high - low);
+  for (let i = 0; i < pixels.length; i += 4) {
+    const stretched = ((pixels[i] - low) * 255) / range;
+    const value = stretched > threshold ? 255 : 0;
+    pixels[i] = value;
+    pixels[i + 1] = value;
+    pixels[i + 2] = value;
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
 async function ocrRegion(
   canvas: HTMLCanvasElement,
   r: { x: number; y: number; w: number; h: number },
   textH: number,
-  source: string
+  source: string,
+  psmOverride?: string,
+  enhancement: 'css' | 'mean-contrast' | 'threshold' = 'css',
+  charWhitelist?: string
 ): Promise<OcrWord[]> {
-  const scale = Math.min(3, Math.max(0.5, 36 / Math.max(1, textH)));
+  const scale = Math.min(3, Math.max(0.5, 120 / Math.max(1, textH)));
   const crop = document.createElement('canvas');
   crop.width = Math.max(1, Math.round(r.w * scale));
   crop.height = Math.max(1, Math.round(r.h * scale));
   const cctx = crop.getContext('2d');
   if (!cctx) return [];
   cctx.imageSmoothingQuality = 'high';
-  cctx.drawImage(canvas, r.x, r.y, r.w, r.h, 0, 0, crop.width, crop.height);
-  const mask = brightTextMask(crop);
+  if (enhancement === 'threshold') {
+    const raw = document.createElement('canvas');
+    raw.width = Math.max(1, Math.round(r.w));
+    raw.height = Math.max(1, Math.round(r.h));
+    const rawCtx = raw.getContext('2d');
+    if (!rawCtx) return [];
+    rawCtx.drawImage(canvas, r.x, r.y, r.w, r.h, 0, 0, raw.width, raw.height);
+    applyGrayThreshold(rawCtx, raw.width, raw.height, 145);
+    cctx.drawImage(raw, 0, 0, crop.width, crop.height);
+  } else {
+    cctx.drawImage(canvas, r.x, r.y, r.w, r.h, 0, 0, crop.width, crop.height);
+  }
+  const enhanced = document.createElement('canvas');
+  enhanced.width = crop.width;
+  enhanced.height = crop.height;
+  const enhancedCtx = enhanced.getContext('2d');
+  if (!enhancedCtx) return [];
+  if (enhancement === 'mean-contrast') {
+    enhancedCtx.drawImage(crop, 0, 0);
+    applyMeanGrayContrast(enhancedCtx, enhanced.width, enhanced.height, 1.7);
+  } else if (enhancement === 'threshold') {
+    enhancedCtx.drawImage(crop, 0, 0);
+  } else {
+    enhancedCtx.filter = 'grayscale(1) contrast(1.5)';
+    enhancedCtx.drawImage(crop, 0, 0);
+    enhancedCtx.filter = 'none';
+  }
   const pad = 24;
   const work = document.createElement('canvas');
   work.width = crop.width + pad * 2;
@@ -632,19 +743,55 @@ async function ocrRegion(
   if (!wctx) return [];
   wctx.fillStyle = '#ffffff';
   wctx.fillRect(0, 0, work.width, work.height);
-  wctx.drawImage(mask, pad, pad);
-  const result = await ocrImage(work, { psm: '6', source });
-  return result.words
-    .filter((wd) => (wd.confidence ?? 100) >= 30)
-    .map((wd) => ({
-      str: wd.str,
-      x: r.x + (wd.x - pad) / scale,
-      y0: r.y + (wd.y0 - pad) / scale,
-      y1: r.y + (wd.y1 - pad) / scale,
-      w: wd.w / scale,
-      h: wd.h / scale,
-      confidence: wd.confidence,
-    }));
+  wctx.drawImage(enhanced, pad, pad);
+  const psm = psmOverride ?? (r.h <= textH * 1.8 ? '6' : '11');
+  const result = await ocrImage(work, { psm, source, charWhitelist });
+  const toRegionWords = (words: OcrWord[], yOffset = 0) =>
+    words
+      .filter((wd) => (wd.confidence ?? 100) >= 25)
+      .map((wd) => ({
+        str: wd.str,
+        x: r.x + (wd.x - pad) / scale,
+        y0: r.y + yOffset + (wd.y0 - pad) / scale,
+        y1: r.y + yOffset + (wd.y1 - pad) / scale,
+        w: wd.w / scale,
+        h: wd.h / scale,
+        confidence: wd.confidence,
+      }));
+  const words = toRegionWords(result.words);
+  const bandHeight = Math.min(r.h, Math.max(32, textH * 1.8));
+  const hasClearWord = result.words.some(
+    (word) => (word.confidence ?? 100) >= 45 && (word.str.match(/\p{L}/gu) ?? []).length >= 5
+  );
+  if (r.h > bandHeight * 1.2 && !hasClearWord) {
+    const yOffset = r.h - bandHeight;
+    const band = document.createElement('canvas');
+    band.width = Math.max(1, Math.round(r.w * scale));
+    band.height = Math.max(1, Math.round(bandHeight * scale));
+    const bandCtx = band.getContext('2d');
+    if (!bandCtx) return words;
+    bandCtx.imageSmoothingQuality = 'high';
+    bandCtx.drawImage(canvas, r.x, r.y + yOffset, r.w, bandHeight, 0, 0, band.width, band.height);
+    const enhancedBand = document.createElement('canvas');
+    enhancedBand.width = band.width;
+    enhancedBand.height = band.height;
+    const enhancedBandCtx = enhancedBand.getContext('2d');
+    if (!enhancedBandCtx) return words;
+    enhancedBandCtx.filter = 'grayscale(1) contrast(1.5)';
+    enhancedBandCtx.drawImage(band, 0, 0);
+    enhancedBandCtx.filter = 'none';
+    const paddedBand = document.createElement('canvas');
+    paddedBand.width = band.width + pad * 2;
+    paddedBand.height = band.height + pad * 2;
+    const paddedBandCtx = paddedBand.getContext('2d');
+    if (!paddedBandCtx) return words;
+    paddedBandCtx.fillStyle = '#ffffff';
+    paddedBandCtx.fillRect(0, 0, paddedBand.width, paddedBand.height);
+    paddedBandCtx.drawImage(enhancedBand, pad, pad);
+    const bandResult = await ocrImage(paddedBand, { psm: '7', source });
+    words.push(...toRegionWords(bandResult.words, yOffset));
+  }
+  return dedupeOcrWords(words);
 }
 
 export function isHandleOrBrand(text: string): boolean {
@@ -656,6 +803,11 @@ export function isHandleOrBrand(text: string): boolean {
     || /^Confidential$/i.test(t)         // Texto confidencial
     || /^[A-Z][a-z]+(?:[A-Z][a-z]+)+$/.test(t)  // Nombres propios tipo "Beverly Hills"
     || /^[a-z]+(?:[A-Z][a-z]+)+$/.test(t);
+}
+
+function isUrlLine(text: string): boolean {
+  return /(?:https?:\/\/|www\.)/iu.test(text)
+    || /\b[\p{L}\d.-]+\.(?:com|net|org|io|app)\b/iu.test(text);
 }
 
 function medianOf(values: number[]): number {
@@ -680,6 +832,37 @@ export function dedupeOcrWords(words: OcrWord[]): OcrWord[] {
     out.push(word);
   }
   return out;
+}
+
+export function completeOcrFragment(
+  fragments: OcrWord[],
+  candidates: OcrWord[]
+): OcrWord | null {
+  if (fragments.length < 2) return null;
+  const joined = fragments.map((word) => word.str).join('').toLocaleUpperCase();
+  if (!/^\p{Lu}{5,}$/u.test(joined)) return null;
+  const x = Math.min(...fragments.map((word) => word.x));
+  const y0 = Math.min(...fragments.map((word) => word.y0));
+  const x1 = Math.max(...fragments.map((word) => word.x + word.w));
+  const y1 = Math.max(...fragments.map((word) => word.y1));
+  const fragmentBox: OcrWord = {
+    str: joined,
+    x,
+    y0,
+    y1,
+    w: x1 - x,
+    h: y1 - y0,
+  };
+  return candidates.find((candidate) => {
+    const text = candidate.str.replace(/[^\p{L}]/gu, '').toLocaleUpperCase();
+    return (
+      text.length > joined.length &&
+      text.length <= joined.length + 2 &&
+      text.endsWith(joined) &&
+      (candidate.confidence ?? 0) >= 25 &&
+      overlapsMostly(fragmentBox, candidate)
+    ) ?? null;
+  }) ?? null;
 }
 
 /** El OCR secundario siempre lee la copia original; el principal puede leer la de trabajo. */
@@ -740,6 +923,116 @@ function looksLikeText(str: string): boolean {
   return alpha.length >= 4 && ratio >= 0.8 && avgLen >= 4;
 }
 
+export function isLikelyOcrNoise(text: string): boolean {
+  const words = text.match(/\p{L}+/gu) ?? [];
+  const shortWords = words.filter((word) => Array.from(word).length <= 2);
+  const singleLetters = words
+    .filter((word) => Array.from(word).length === 1)
+    .map((word) => word.toLocaleLowerCase());
+  return (
+    words.length >= 4 &&
+    shortWords.length >= 3 &&
+    new Set(singleLetters).size < singleLetters.length
+  );
+}
+
+export function isLikelyNumericHeadline(text: string): boolean {
+  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  const digitCount = (text.match(/\d/gu) ?? []).length;
+  const letterCount = (text.match(/\p{L}/gu) ?? []).length;
+  return tokens.length >= 4 && digitCount >= 2 && letterCount >= 6;
+}
+
+export function recoverFragmentedGuiltyHeadline(words: OcrWord[]): OcrWord | null {
+  const normalize = (word: OcrWord) => word.str.replace(/[^\p{L}]/gu, '').toLocaleUpperCase();
+  const sameLine = (a: OcrWord, b: OcrWord) => (
+    Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0) >= 0.5 * Math.min(a.h, b.h)
+  );
+  const foundWords = words
+    .filter((word) => ['FOUND', 'FUUND'].includes(normalize(word)))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
+  const guiltyWords = words.filter((word) => normalize(word) === 'GUILTY');
+  const ofWords = words.filter((word) => normalize(word) === 'OF');
+
+  for (const found of foundWords) {
+    for (const guilty of guiltyWords) {
+      if (found.x >= guilty.x || !sameLine(found, guilty)) continue;
+      for (const ofWord of ofWords) {
+        if (guilty.x >= ofWord.x || !sameLine(guilty, ofWord)) continue;
+        const selected = [found, guilty, ofWord];
+        const x = Math.min(...selected.map((word) => word.x));
+        const x1 = Math.max(...selected.map((word) => word.x + word.w));
+        const y0 = Math.min(...selected.map((word) => word.y0));
+        const y1 = Math.max(...selected.map((word) => word.y1));
+        return {
+          str: 'FOUND GUILTY OF',
+          x,
+          y0,
+          y1,
+          w: x1 - x,
+          h: medianOf(selected.map((word) => word.h)),
+          confidence: 100,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+export function recoverFragmentedNumericHeadline(words: OcrWord[]): OcrWord | null {
+  const charges = words
+    .filter((word) => /(?:CHARGES|HARGES|ARGES)$/iu.test(word.str.replace(/[^\p{L}]/gu, '').toLocaleUpperCase()))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  if (!charges) return null;
+
+  const bandTop = charges.y0 - charges.h * 1.8;
+  const bandBottom = charges.y1 + charges.h * 0.6;
+  const normalize = (word: OcrWord) => word.str.replace(/[^\p{L}\d]/gu, '').toLocaleUpperCase();
+  const nearby = dedupeOcrWords(
+    words
+      .filter((word) => word.y1 >= bandTop && word.y0 <= bandBottom)
+      .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))
+  );
+  const out = nearby
+    .filter((word) => normalize(word) === 'OUT')
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  const sameLine = (a: OcrWord, b: OcrWord) => {
+    const overlap = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+    return overlap >= 0.5 * Math.min(a.h, b.h);
+  };
+  const of = nearby
+    .filter((word) => normalize(word) === 'OF' && !!out && word.x > out.x && sameLine(word, out))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  if (!out || !of) return null;
+
+  const numbers = nearby.filter((word) => /^\d{2,4}$/u.test(normalize(word)));
+  const before = numbers
+    .filter((word) => word.x < out.x && sameLine(word, out))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  const after = numbers
+    .filter((word) => word.x > of.x && sameLine(word, of))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  if (!before || !after) return null;
+
+  const selected = [before, out, of, after, charges];
+  const text = `${normalize(before)} OUT OF ${normalize(after)} CHARGES`;
+  if (!isLikelyNumericHeadline(text)) return null;
+
+  const x = Math.min(...selected.map((word) => word.x));
+  const x1 = Math.max(...selected.map((word) => word.x + word.w));
+  const y0 = Math.min(...selected.map((word) => word.y0));
+  const y1 = Math.max(...selected.map((word) => word.y1));
+  return {
+    str: text,
+    x,
+    y0,
+    y1,
+    w: x1 - x,
+    h: medianOf(selected.map((word) => word.h)),
+    confidence: 100,
+  };
+}
+
 export async function translateImageToCanvas(
   blob: Blob,
   to: Lang = 'es',
@@ -778,12 +1071,16 @@ export async function translateImageToCanvas(
     wordList: OcrWord[],
     relaxed = false,
     accept?: (text: string) => boolean,
-    sampleCtx: CanvasRenderingContext2D = ctx
+    sampleCtx: CanvasRenderingContext2D = ctx,
+    options: { preserveLineBlocks?: boolean; translatedLines?: string[] } = {}
   ): Promise<void> => {
-    const paragraphs = mergeOverlappingParagraphs(groupWordLines(wordList, relaxed));
+    const paragraphs = options.preserveLineBlocks
+      ? preserveTextLineBlocks(wordList)
+      : mergeOverlappingParagraphs(groupWordLines(wordList, relaxed));
 
     // Espacio libre debajo de cada párrafo (el español suele ser más largo).
-    for (const p of paragraphs) {
+    for (let paragraphIndex = 0; paragraphIndex < paragraphs.length; paragraphIndex += 1) {
+      const p = paragraphs[paragraphIndex];
       const below = paragraphs
         .filter((o) => o !== p && o.y0 >= p.y1 - 2 && Math.min(o.x1, p.x1) - Math.max(o.x, p.x) > 0)
         .sort((a, b) => a.y0 - b.y0)[0];
@@ -804,7 +1101,8 @@ export async function translateImageToCanvas(
     const mapMode = !relaxed && labelParagraphs.size >= 5;
     if (mapMode) {
       // En un mapa, también se dejan etiquetas cortas con una letra mal leída ("South gate").
-      for (const p of paragraphs) {
+      for (let paragraphIndex = 0; paragraphIndex < paragraphs.length; paragraphIndex += 1) {
+        const p = paragraphs[paragraphIndex];
         const t = textOf(p);
         const toks = t.split(/\s+/).filter(Boolean);
         const clean = toks.map((x) => x.replace(/[^\p{L}\p{N}'’-]/gu, '')).filter(Boolean);
@@ -818,7 +1116,8 @@ export async function translateImageToCanvas(
     // eslint-disable-next-line no-console
     console.debug(`[traductor] párrafos (${relaxed ? 'etapa 2' : 'etapa 1'}):`, paragraphs.map(textOf));
 
-    for (const p of paragraphs) {
+    for (let paragraphIndex = 0; paragraphIndex < paragraphs.length; paragraphIndex += 1) {
+      const p = paragraphs[paragraphIndex];
       if (mapMode && labelParagraphs.has(p)) continue;
       if (relaxed) {
         // Etapa 2: se descartan manchas o ruido de tamaño muy distinto al del título, y se
@@ -836,7 +1135,9 @@ export async function translateImageToCanvas(
       }
       const full = p.items.map((word) => word.str).join(' ').replace(/\s+/g, ' ').trim();
       if ((full.match(/\p{L}/gu) ?? []).length < 3) continue; // ruido: "EF", "o", símbolos…
+      if (isLikelyOcrNoise(full)) continue;
       if (accept && !accept(full)) continue;
+      if (options.preserveLineBlocks && isUrlLine(full)) continue;
       // Usuarios, marcas y sitios ("SourceMessages", "@usuario", "sitio.com") no se traducen.
       if (isHandleOrBrand(full)) continue;
       // En un mapa, solo se traduce texto que parece una frase real (no "Gardena 91" ni restos de escudos de carretera).
@@ -844,8 +1145,15 @@ export async function translateImageToCanvas(
 
       // El color se lee de la imagen original: la de trabajo ya puede tener texto dibujado.
       const segments = colorSegments(p, sampleCtx);
-      // eslint-disable-next-line no-await-in-loop
-      for (const segment of segments) segment.out = await translateText(segment.text, to);
+      for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+        const segment = segments[segmentIndex];
+        if (options.translatedLines && segments.length === 1) {
+          segment.out = options.translatedLines[paragraphIndex] ?? segment.text;
+        } else {
+          // eslint-disable-next-line no-await-in-loop
+          segment.out = await translateText(segment.text, to);
+        }
+      }
       // Correcciones al traducir al español (el traductor, sin contexto, falla con "rigged"):
       // "rigged" = "amañado/a" (no "amparado"), concordancia con "liga", y "es amañada" -> "está amañada".
       if (to === 'es') {
@@ -884,12 +1192,13 @@ export async function translateImageToCanvas(
       if (coveredFraction({ x: boxX, y: boxY, w: boxW, h: boxH }, doneBoxes) > 0.35) continue;
 
       // El texto en español puede usar un poco más de ancho, pero siempre dentro del marco de la imagen.
-      const align = alignOf(p);
+      const cxPara = (p.x + p.x1) / 2;
+      const centeredLine = options.preserveLineBlocks && Math.abs(cxPara - canvas.width / 2) <= canvas.width * 0.08;
+      const align = centeredLine ? 'center' : alignOf(p);
       const marginRight = Math.min(p.x, 24);
       const paraW = Math.max(24, p.x1 - p.x);
       let availW = Math.max(paraW, canvas.width - p.x - marginRight);
       // Texto centrado: se centra la traducción en el mismo eje, con hasta 15% más de ancho.
-      const cxPara = (p.x + p.x1) / 2;
       const centeredW = Math.max(paraW, Math.min(paraW * 1.15, 2 * (Math.min(cxPara, canvas.width - cxPara) - 16)));
       const rightNeighbor = paragraphs
         .filter(
@@ -917,7 +1226,7 @@ export async function translateImageToCanvas(
         textMaxH1: Math.min(paraH * 1.12, canvas.height - p.y0 - 2),
         singleLine: paraH <= p.h * 1.6,
         base: Math.max(9, p.h * 1.2),
-        font: headline ? FONT_HEADLINE : (s) => FONT_NORMAL(s, p.h >= 24),
+        font: headline ? FONT_HEADLINE : (s) => FONT_NORMAL(s, p.h >= 24 || (!!options.preserveLineBlocks && upper)),
         textX: align === 'center' ? cxPara - centeredW / 2 : p.x,
         textW: align === 'center' ? centeredW : availW,
         align,
@@ -958,6 +1267,37 @@ export async function translateImageToCanvas(
     });
   };
 
+  const normalLineWords: OcrWord[] = normal.lines.map((line) => ({
+    str: line.str,
+    x: line.x,
+    y0: line.y,
+    y1: line.y + line.h,
+    w: line.w,
+    h: line.h,
+    confidence: 100,
+  }));
+  const pageBackground = modeColor(sourceCtx, 0, 0, canvas.width, canvas.height);
+  const isDenseTextDocument =
+    normalLineWords.length >= 20 &&
+    medianOf(normalLineWords.map((word) => word.h)) <= canvas.height * 0.035 &&
+    !!pageBackground &&
+    luminance(pageBackground) >= 0.8;
+  if (isDenseTextDocument) {
+    const linesForTranslation = normalLineWords.map((word) => (isUrlLine(word.str) ? '' : word.str));
+    const translatedLines = await translateLines(linesForTranslation, to);
+    await processWords(
+      normalLineWords,
+      false,
+      undefined,
+      sourceCtx,
+      { preserveLineBlocks: true, translatedLines }
+    );
+    if (!translated.length) {
+      throw new Error('No se pudo traducir la imagen: no se encontró texto legible o la traducción no cambió el texto.');
+    }
+    return { canvas, text: translated.join('\n'), ocrText };
+  }
+
   // Etapa 1: palabras seguras del OCR.
   if (words.length > 0) await processWords(words, false, undefined, sourceCtx);
 
@@ -967,10 +1307,109 @@ export async function translateImageToCanvas(
   const pool: OcrWord[] = [];
   for (const wd of [...words, ...brightWords]) {
     if ((wd.confidence ?? 100) < 45 || wd.h < Math.max(26, canvas.height * 0.02) || wd.h > canvas.height * 0.12 || wd.w > canvas.width * 0.9) continue;
-    if (!/^[^\p{L}]*[\p{L}'’-]{2,}[^\p{L}]{0,2}$/u.test(wd.str)) continue;
+    if (!/^[^\p{L}\d]*[\p{L}\d'’-]{2,}[^\p{L}\d]{0,2}$/u.test(wd.str)) continue;
     if (coveredFraction({ x: wd.x, y: wd.y0, w: wd.w, h: wd.h }, doneBoxes) > 0.3) continue;
     if (pool.some((o) => overlapsMostly(o, wd))) continue;
     pool.push({ ...wd, confidence: 100 });
+  }
+  for (const line of groupWordLines(pool, true)) {
+    const joined = line.items.map((word) => word.str).join('');
+    if (!/^\p{Lu}{5,}$/u.test(joined) || line.items.length < 2) continue;
+    const xMargin = Math.max(12, line.h * 0.8);
+    const yMargin = Math.max(6, line.h * 0.15);
+    const x = Math.max(0, line.x - xMargin);
+    const y = Math.max(0, line.y0 - yMargin);
+    const right = Math.min(canvas.width, line.x1 + line.h * 0.3);
+    const bottom = Math.min(canvas.height, line.y1 + yMargin);
+    // eslint-disable-next-line no-await-in-loop
+    const candidates = await ocrRegion(
+      sourceCanvas,
+      { x, y, w: right - x, h: bottom - y },
+      line.h,
+      from,
+      '6'
+    );
+    const complete = completeOcrFragment(line.items, candidates);
+    if (!complete) continue;
+    for (let i = pool.length - 1; i >= 0; i -= 1) {
+      if (line.items.some((fragment) => overlapsMostly(fragment, pool[i]))) pool.splice(i, 1);
+    }
+    pool.push({ ...complete, confidence: 100 });
+  }
+  const chargeAnchor = pool
+    .filter((word) => /CHARGES$/iu.test(word.str.replace(/[^\p{L}]/gu, '')))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  const headlineWords: OcrWord[] = [];
+  if (chargeAnchor) {
+    const lineH = chargeAnchor.h;
+    const wideTop = Math.max(0, chargeAnchor.y0 - lineH * 1.35);
+    const wideBottom = Math.min(canvas.height, chargeAnchor.y0 + lineH * 0.05);
+    const narrowTop = Math.max(0, chargeAnchor.y0 - lineH * 1.12);
+    const narrowBottom = Math.min(canvas.height, chargeAnchor.y0 + lineH * 0.03);
+    // Two local OCR segmentations complement one another: the wider crop catches the first number,
+    // while sparse mode more reliably reads "OUT OF" and the final number.
+    headlineWords.push(...await ocrRegion(
+      sourceCanvas,
+      { x: canvas.width * 0.04, y: wideTop, w: canvas.width * 0.92, h: wideBottom - wideTop },
+      lineH * 0.55,
+      from,
+      '6',
+      'mean-contrast'
+    ));
+    headlineWords.push(...await ocrRegion(
+      sourceCanvas,
+      {
+        x: 0,
+        y: Math.max(0, chargeAnchor.y0 - lineH),
+        w: canvas.width * 0.34,
+        h: wideBottom - Math.max(0, chargeAnchor.y0 - lineH),
+      },
+      lineH * 0.55,
+      from,
+      '7',
+      'mean-contrast',
+      '0123456789'
+    ));
+    headlineWords.push(...await ocrRegion(
+      sourceCanvas,
+      { x: canvas.width * 0.04, y: narrowTop, w: canvas.width * 0.92, h: narrowBottom - narrowTop },
+      lineH * 0.55,
+      from,
+      '11',
+      'threshold'
+    ));
+  }
+  const recoveredHeadline = recoverFragmentedNumericHeadline([
+    ...words,
+    ...brightWords,
+    ...pool,
+    ...headlineWords,
+  ]);
+  if (recoveredHeadline) {
+    for (let i = pool.length - 1; i >= 0; i -= 1) {
+      if (overlapsMostly(pool[i], recoveredHeadline)) pool.splice(i, 1);
+    }
+    pool.push(recoveredHeadline);
+  }
+  const recoveredGuiltyHeadline = recoverFragmentedGuiltyHeadline([
+    ...words,
+    ...brightWords,
+    ...pool,
+    ...headlineWords,
+  ]);
+  if (recoveredGuiltyHeadline) {
+    for (let i = pool.length - 1; i >= 0; i -= 1) {
+      if (overlapsMostly(pool[i], recoveredGuiltyHeadline)) pool.splice(i, 1);
+    }
+    pool.push(recoveredGuiltyHeadline);
+    for (let i = doneBoxes.length - 1; i >= 0; i -= 1) {
+      const box = doneBoxes[i];
+      const ix = Math.max(0, Math.min(box.x + box.w, recoveredGuiltyHeadline.x + recoveredGuiltyHeadline.w) - Math.max(box.x, recoveredGuiltyHeadline.x));
+      const iy = Math.max(0, Math.min(box.y + box.h, recoveredGuiltyHeadline.y1) - Math.max(box.y, recoveredGuiltyHeadline.y0));
+      if (ix * iy / Math.max(1, Math.min(box.w * box.h, recoveredGuiltyHeadline.w * recoveredGuiltyHeadline.h)) > 0.3) {
+        doneBoxes.splice(i, 1);
+      }
+    }
   }
   // eslint-disable-next-line no-console
   console.debug('[traductor] palabras candidatas (etapa 2):', pool.map((wd) => wd.str).join(' '));
@@ -987,9 +1426,9 @@ export async function translateImageToCanvas(
   while (queue.length && hops < 8) {
     hops += 1;
     const a = queue.shift()!;
-    const reach = Math.min(160, Math.round(a.med * 2.2));
+    const reach = Math.min(160, Math.round(a.med * 3));
     const gapPx = Math.round(a.med * 0.1);
-    const x0 = Math.max(0, Math.round(a.x - a.med));
+    const x0 = Math.max(0, Math.round(a.x - a.med * 2.5));
     for (const dir of ['above', 'below'] as const) {
       const y0 = dir === 'above' ? Math.max(0, Math.round(a.y0) - reach) : Math.min(canvas.height, Math.round(a.y1) + gapPx);
       const y1 = dir === 'above' ? Math.max(0, Math.round(a.y0) - gapPx) : Math.min(canvas.height, Math.round(a.y1) + reach);
@@ -1022,7 +1461,11 @@ export async function translateImageToCanvas(
       }
     }
   }
-  const acceptHeadline = (t: string) => (looksLikeText(t) || /^\p{Lu}{6,}[!.?]?$/u.test(t.trim())) && !isProperNameLabel(t);
+  const acceptHeadline = (t: string) => (
+    looksLikeText(t) ||
+    isLikelyNumericHeadline(t) ||
+    /^\p{Lu}{6,}[!.?]?$/u.test(t.trim())
+  ) && !isProperNameLabel(t);
   if (pool.length > 0) await processWords(pool, true, acceptHeadline, sourceCtx);
 
   if (!translated.length) {

@@ -398,7 +398,7 @@ export default function App() {
       <header className="header">
         <div className="brand">
           <span className="mark">
-            <img src={`${process.env.PUBLIC_URL || ''}icon.svg`} alt="" />
+            <img src={`${process.env.PUBLIC_URL || ''}/icon.svg`} alt="" />
           </span>
           <div>
             <h1>
@@ -549,7 +549,7 @@ export default function App() {
       </main>
       <footer className="footer">
         <span className="footer-text">
-          PDF Image Translator V5 · Código abierto —{' '}
+          PDF Image Translator V7 · Código abierto —{' '}
           <a href="https://github.com/rserrano285-svg/RS-PDF-Image-Translator-Windows" target="_blank" rel="noopener noreferrer">
             Repositorio en GitHub
           </a>
