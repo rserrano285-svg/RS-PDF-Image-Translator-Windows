@@ -41,6 +41,10 @@ npm run electron:build
 
 El instalador aparece en la carpeta `dist/`.
 
+### Firma digital de Windows
+
+El empaquetado de Windows requiere un certificado de firma de código válido; el build falla si no está configurado. `electron-builder` lee `CSC_LINK` (ruta al certificado `.pfx`) y `CSC_KEY_PASSWORD` desde el entorno local o desde secretos del sistema de CI. Nunca subas el certificado ni su contraseña al repositorio o al chat.
+
 ## Pruebas
 
 ```powershell

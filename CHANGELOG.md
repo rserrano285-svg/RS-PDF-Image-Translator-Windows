@@ -6,6 +6,7 @@ Convención de versiones RS App: cada cambio visible se etiqueta con una V y se 
 
 - Se corrigió la ruta del logo de marca para que cargue con la ruta relativa usada por el paquete de producción de Electron.
 - Se reemplazaron los metadatos de plantilla de Create React App por el nombre, idioma y descripción reales del producto.
+- El empaquetado de Windows ahora exige un certificado de firma de código para impedir generar por accidente instaladores sin firma.
 
 ## V7 — Conservación del diseño de documentos densos (2026-12-10)
 
