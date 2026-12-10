@@ -1,4 +1,10 @@
-import { isHandleOrBrand, dedupeOcrWords, ocrCanvasFor, mergeOverlappingParagraphs } from './image-translate';
+import {
+  isHandleOrBrand,
+  dedupeOcrWords,
+  ocrCanvasFor,
+  mergeOverlappingParagraphs,
+  normalizeImageOutputType,
+} from './image-translate';
 
 jest.mock('tesseract.js', () => ({ createWorker: jest.fn() }));
 
@@ -76,5 +82,18 @@ describe('isHandleOrBrand', () => {
 
   it('no marca frases normales como marcas', () => {
     expect(isHandleOrBrand('Your consciousness is expanding')).toBe(false);
+  });
+});
+
+describe('formato de salida de imágenes', () => {
+  it('conserva JPEG y WebP soportados', () => {
+    expect(normalizeImageOutputType('image/jpeg')).toBe('image/jpeg');
+    expect(normalizeImageOutputType('image/jpg')).toBe('image/jpeg');
+    expect(normalizeImageOutputType('image/webp')).toBe('image/webp');
+  });
+
+  it('usa PNG para GIF, BMP u otros formatos que el canvas no puede codificar', () => {
+    expect(normalizeImageOutputType('image/gif')).toBe('image/png');
+    expect(normalizeImageOutputType('image/bmp')).toBe('image/png');
   });
 });

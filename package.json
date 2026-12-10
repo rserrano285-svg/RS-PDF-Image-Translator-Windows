@@ -1,7 +1,9 @@
 {
   "name": "pdf_imge_traslator",
-  "version": "0.4.22",
+  "version": "0.4.23",
   "private": true,
+  "description": "PDF and image translator for Windows",
+  "author": "Rene Serrano",
   "main": "electron/main.cjs",
   "homepage": ".",
   "dependencies": {

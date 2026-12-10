@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { Lang } from './services/translate';
 import type { RenderedPage } from './services/pdf-render';
 import type { TranslatedPage } from './services/pdf-generate';
+import { translatedPdfName, translatedImageName } from './services/output-format';
 import './App.css';
 
 const MAX_PAGES = 60;
@@ -347,7 +348,7 @@ export default function App() {
       setResult({
         type: 'pdf',
         blobUrl: URL.createObjectURL(blob),
-        downloadName: file.name.replace(/\.pdf$/i, '') + '_traducido.pdf',
+        downloadName: translatedPdfName(file.name),
         pageCount: selected.length,
         totalPages: pages.length,
         orientation:
@@ -378,10 +379,11 @@ export default function App() {
         return;
       }
       const blob = await canvasToBlob(canvas, currentFile.type || 'image/png');
+      const downloadName = translatedImageName(currentFile.name, blob.type);
       setResult({
         type: 'image',
         blobUrl: URL.createObjectURL(blob),
-        downloadName: currentFile.name,
+        downloadName,
       });
       setMessage('');
       setStatus('idle');
@@ -547,7 +549,7 @@ export default function App() {
       </main>
       <footer className="footer">
         <span className="footer-text">
-          PDF Image Translator V2 · Código abierto —{' '}
+          PDF Image Translator V5 · Código abierto —{' '}
           <a href="https://github.com/rserrano285-svg/RS-PDF-Image-Translator-Windows" target="_blank" rel="noopener noreferrer">
             Repositorio en GitHub
           </a>

@@ -1,6 +1,13 @@
 # Changelog — PDF Image Translator Windows
 
-Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V4**. `package.json` mantiene `0.4.22` solo por requisito técnico de npm.
+Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V5**. `package.json` mantiene `0.4.23` solo por requisito técnico de npm.
+
+## V5 — Formatos de salida seguros y repositorio consolidado (2026-12-09)
+
+- La salida conserva el formato solicitado: un PDF siempre se guarda como `.pdf` y una imagen conserva PNG, JPEG/JPG o WebP según el archivo original.
+- GIF, BMP y formatos no exportables por Canvas se convierten de forma segura a PNG.
+- Se eliminó una restricción vertical fija heredada de una fotografía específica, para que la traducción funcione con imágenes de cualquier tamaño.
+- Se actualizaron las pruebas de formatos y se corrigió la advertencia de lint relacionada con la versión del proyecto.
 
 ## Mejora — Selector de idioma de origen con el mismo estilo (2026-12-03)
 

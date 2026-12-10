@@ -1,6 +1,6 @@
 appId: com.rserr.pdf_image_translator
 productName: PDF Image Translator
-artifactName: PDF Image Translator Setup.exe
+artifactName: PDF Image Translator V5 Setup.exe
 extraMetadata:
   main: electron/main.cjs
 files:
