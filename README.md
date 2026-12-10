@@ -43,7 +43,7 @@ El instalador aparece en la carpeta `dist/`.
 
 ### Firma digital de Windows
 
-El empaquetado de Windows requiere un certificado de firma de código válido; el build falla si no está configurado. `electron-builder` lee `CSC_LINK` (ruta al certificado `.pfx`) y `CSC_KEY_PASSWORD` desde el entorno local o desde secretos del sistema de CI. Nunca subas el certificado ni su contraseña al repositorio o al chat.
+El instalador puede generarse sin firma; Windows puede mostrar una advertencia de publicador desconocido al abrirlo. Para firmarlo, `electron-builder` lee `CSC_LINK` (ruta al certificado `.pfx`) y `CSC_KEY_PASSWORD` desde el entorno local o desde secretos del sistema de CI. Nunca subas el certificado ni su contraseña al repositorio o al chat.
 
 ## Pruebas
 

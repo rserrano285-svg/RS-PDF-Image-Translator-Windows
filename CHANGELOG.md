@@ -10,6 +10,7 @@ Convención de versiones RS App: cada cambio visible se etiqueta con una V y se 
 - La traducción mantiene el tamaño y el ancho del panel de origen, evita desbordamientos y preserva «GENIUS» en «GENIUS Act».
 - La app abre en modo oscuro de forma predeterminada y respeta la preferencia de tema guardada.
 - La versión visible de la app, el nombre del instalador y el README se actualizan a V9.
+- El instalador V9 puede generarse sin certificado de firma; Windows podría advertir que el publicador es desconocido.
 
 ## V8 — Corrección del logo en la app de escritorio (2026-12-10)
 

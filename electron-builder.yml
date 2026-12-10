@@ -9,6 +9,6 @@ files:
   - package.json
 win:
   icon: icon.ico
-  forceCodeSigning: true
+  forceCodeSigning: false
 nsis:
   createDesktopShortcut: always
