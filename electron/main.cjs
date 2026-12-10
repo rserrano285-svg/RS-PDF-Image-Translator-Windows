@@ -84,11 +84,13 @@ function createWindow(url) {
     return { action: 'deny' };
   });
 
-  try {
-    const iconPath = path.join(__dirname, '..', 'build', 'icon.ico');
-    if (fs.existsSync(iconPath)) mainWindow.setIcon(iconPath);
-  } catch {
-    // El icono empaquetado ya se usa en el exe.
+  const iconPath = app.isPackaged
+    ? path.join(process.resourcesPath, 'icon.ico')
+    : path.join(app.getAppPath(), 'icon.ico');
+  if (!fs.existsSync(iconPath)) {
+    console.error('[main] app icon not found:', iconPath);
+  } else {
+    mainWindow.setIcon(iconPath);
   }
 
   const wc = mainWindow.webContents;

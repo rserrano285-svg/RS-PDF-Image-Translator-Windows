@@ -11,6 +11,7 @@
 # production
 /build
 /dist
+/PDF Image Translator V9/
 
 # misc
 .DS_Store

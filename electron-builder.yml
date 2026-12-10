@@ -7,6 +7,9 @@ files:
   - build/**/*
   - electron/**/*
   - package.json
+extraResources:
+  - from: icon.ico
+    to: icon.ico
 win:
   icon: icon.ico
   forceCodeSigning: false
