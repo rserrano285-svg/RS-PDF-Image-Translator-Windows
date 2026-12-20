@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { Lang } from './services/translate';
-import type { RenderedPage } from './services/pdf-render';
-import type { TranslatedPage } from './services/pdf-generate';
+import type { ExtractedPdfPage } from './services/pdf-render';
+import type { TranslatedPdfPage } from './services/pdf-generate';
 import { translatedPdfName, translatedImageName } from './services/output-format';
+import { APP_VERSION } from './version';
 import './App.css';
 
 const MAX_PAGES = 60;
@@ -31,6 +32,8 @@ interface PdfResult {
   downloadName: string;
   pageCount: number;
   totalPages: number;
+  scannedPages: number;
+  outputBytes: number;
   /** Orientación de la primera página, para ajustar la impresión. */
   orientation: 'landscape' | 'portrait';
   texts: string[];
@@ -41,6 +44,7 @@ interface ImageResult {
   type: 'image';
   blobUrl: string;
   downloadName: string;
+  outputBytes: number;
 }
 
 type Result = PdfResult | ImageResult | null;
@@ -53,8 +57,14 @@ function fileThumbUrl(file: File): string {
   }
 }
 
+function detectKind(file: File): 'pdf' | 'image' {
+  const name = file.name.toLowerCase();
+  if (name.endsWith('.pdf') || file.type === 'application/pdf') return 'pdf';
+  return 'image';
+}
+
 function isImageFile(file: File): boolean {
-  return (file.type || '').startsWith('image/');
+  return detectKind(file) === 'image';
 }
 
 function isPdfFile(file: File): boolean {
@@ -72,12 +82,6 @@ function classNames(...parts: (string | Record<string, boolean> | undefined)[]):
     }
   }
   return names.join(' ');
-}
-
-function detectKind(file: File): 'pdf' | 'image' {
-  const name = file.name.toLowerCase();
-  if (name.endsWith('.pdf') || file.type === 'application/pdf') return 'pdf';
-  return 'image';
 }
 
 function formatBytes(n: number): string {
@@ -126,13 +130,18 @@ export default function App() {
   const [thumbUrl, setThumbUrl] = useState('');
   const thumbRef = useRef('');
   const translateTimerRef = useRef<number | null>(null);
+  const latestLangsRef = useRef<{ to: Lang; from: string }>({ to: 'es', from: 'auto' });
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    latestLangsRef.current = { to: toLang, from: fromLang };
+  }, [toLang, fromLang]);
 
   useEffect(() => {
     try {
       window.localStorage.setItem('pdfTranslator:dark', String(dark));
     } catch {
-      // Sin acceso a localStorage (p. ej. ventana anonima); todo igual.
+      // Sin acceso a localStorage (p. ej. ventana anónima); todo igual.
     }
     document.documentElement.classList.toggle('dark', dark);
   }, [dark]);
@@ -146,6 +155,7 @@ export default function App() {
   useEffect(
     () => () => {
       if (thumbRef.current) URL.revokeObjectURL(thumbRef.current);
+      if (translateTimerRef.current) window.clearTimeout(translateTimerRef.current);
     },
     []
   );
@@ -163,27 +173,30 @@ export default function App() {
     thumbRef.current = f ? fileThumbUrl(f) : '';
     setThumbUrl(thumbRef.current);
 
+    if (translateTimerRef.current) {
+      window.clearTimeout(translateTimerRef.current);
+      translateTimerRef.current = null;
+    }
+
     if (f && isImageFile(f)) {
-      // Al adjuntar una imagen se traduce automáticamente; el usuario ve
-      // el resultado en el mismo lugar donde está su archivo.
-      if (translateTimerRef.current) window.clearTimeout(translateTimerRef.current);
       translateTimerRef.current = window.setTimeout(() => {
-        void translateImage(f);
+        translateTimerRef.current = null;
+        void translateImage(f, latestLangsRef.current.to, latestLangsRef.current.from);
       }, 300);
     }
   }
 
-  function onDragOver(e: React.DragEvent<HTMLLabelElement>) {
+  function onDragOver(e: React.DragEvent<HTMLElement>) {
     e.preventDefault();
     setDragging(true);
   }
 
-  function onDragLeave(e: React.DragEvent<HTMLLabelElement>) {
+  function onDragLeave(e: React.DragEvent<HTMLElement>) {
     e.preventDefault();
     setDragging(false);
   }
 
-  function onDrop(e: React.DragEvent<HTMLLabelElement>) {
+  function onDrop(e: React.DragEvent<HTMLElement>) {
     e.preventDefault();
     setDragging(false);
     const f = e.dataTransfer.files?.[0];
@@ -198,22 +211,19 @@ export default function App() {
     }
   }
 
-  function onPaste(e: React.ClipboardEvent<HTMLLabelElement>) {
+  function onPaste(e: React.ClipboardEvent<HTMLElement>) {
     e.preventDefault();
     setDragging(false);
     const items = e.clipboardData?.items;
     if (!items) return;
-    // Buscar el primer elemento que sea una imagen
-    const imageItem = Array.from(items).find((it: any) => it.type.startsWith('image/'));
+    const imageItem = Array.from(items).find((it) => it.type.startsWith('image/'));
     if (!imageItem) return;
-    // Crear un File a partir del ítem del portapapeles
-    const file = imageItem.getAsFile?.();
-    if (!file) return;
-    // Simular el cambio de archivo
+    const pasted = imageItem.getAsFile?.();
+    if (!pasted) return;
     const input = inputRef.current;
     if (input) {
       const dt = new DataTransfer();
-      dt.items.add(file);
+      dt.items.add(pasted);
       input.files = dt.files;
       input.dispatchEvent(new Event('change', { bubbles: true }));
     }
@@ -228,7 +238,6 @@ export default function App() {
     const saveName = numberedName(result.downloadName);
     e.currentTarget.download = saveName;
 
-    // En Electron el diálogo se expone de forma segura mediante preload/contextBridge.
     const electronAPI = (window as unknown as {
       electronAPI?: {
         saveTranslatedFile: (payload: object) => Promise<{ canceled: boolean; filePath?: string }>;
@@ -242,9 +251,10 @@ export default function App() {
         const saved = await electronAPI.saveTranslatedFile({
           name: saveName,
           bytes,
-          filters: result.type === 'pdf'
-            ? [{ name: 'PDF', extensions: ['pdf'] }]
-            : [{ name: 'Imagen', extensions: ['png', 'jpg', 'jpeg'] }],
+          filters:
+            result.type === 'pdf'
+              ? [{ name: 'PDF', extensions: ['pdf'] }]
+              : [{ name: 'Imagen', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
         });
         if (!saved.canceled && saved.filePath) setMessage('Guardado en: ' + saved.filePath);
       } catch (error) {
@@ -259,14 +269,15 @@ export default function App() {
         createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }>;
       }>;
     }).showSaveFilePicker;
-    if (!picker) return; // sin selector: el navegador descarga en Descargas
+    if (!picker) return;
     e.preventDefault();
     try {
       const handle = await picker({
         suggestedName: saveName,
-        types: result.type === 'pdf'
-          ? [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }]
-          : [{ description: 'Imagen', accept: { 'image/*': ['.png', '.jpg', '.jpeg'] } }],
+        types:
+          result.type === 'pdf'
+            ? [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }]
+            : [{ description: 'Imagen', accept: { 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] } }],
       });
       const blob = await (await fetch(result.blobUrl)).blob();
       const writable = await handle.createWritable();
@@ -287,51 +298,72 @@ export default function App() {
     if (!file) return;
     setStatus('busy');
     setWarning('');
-    setMessage('Leyendo el PDF…');
+    setMessage('Analizando estructura del PDF…');
     try {
-      const { renderPdfPages } = await import('./services/pdf-render');
-      const { generatePdf } = await import('./services/pdf-generate');
+      const { extractPdfPages, renderPdfPreviewImages } = await import('./services/pdf-render');
+      const { generateVectorPdf } = await import('./services/pdf-generate');
       const { translateLines } = await import('./services/translate');
 
-      const buf = await file.arrayBuffer();
-      const pages = await renderPdfPages(buf);
-      const limited = pages.length > MAX_PAGES;
-      const selected = limited ? pages.slice(0, MAX_PAGES) : pages;
+      const sourceBytes = await file.arrayBuffer();
+      const { pages: selected, totalPages } = await extractPdfPages(sourceBytes, {
+        limit: MAX_PAGES,
+        sourceLang: fromLang,
+        onProgress: (page, total, isScanned) => {
+          setMessage(
+            isScanned
+              ? `Página escaneada ${page}/${total} · aplicando OCR local…`
+              : `Leyendo página ${page}/${total}…`
+          );
+        },
+      });
 
-      if (limited) {
-        setWarning(`El PDF tiene ${pages.length} páginas; se traducen las primeras ${MAX_PAGES}.`);
+      if (totalPages > MAX_PAGES) {
+        setWarning(`El PDF tiene ${totalPages} páginas; se traducen las primeras ${MAX_PAGES}.`);
       }
 
-      // Traduce el texto de cada página (sin perder el formato: la imagen de la
-      // página original se conserva y solo se sustituyen las líneas traducidas).
-      // Se traducen varias páginas en paralelo para acelerar el proceso.
-      setMessage('Traduciendo páginas…');
-      const translatePage = async (page: RenderedPage): Promise<TranslatedPage> => {
+      const scannedPages = selected.filter((p) => p.isScanned).length;
+
+      setMessage('Traduciendo párrafos…');
+      const translatePage = async (page: ExtractedPdfPage): Promise<TranslatedPdfPage> => {
         const translated = await translateLines(
-          page.textItems.map((item) => item.str),
-          toLang
+          page.blocks.map((block) => block.str),
+          toLang,
+          fromLang
         );
-        const items = page.textItems.flatMap((item, index) => {
+        const blocks = page.blocks.flatMap((block, index) => {
           const text = (translated[index] ?? '').trim();
-          // Si no cambió (ya estaba en el idioma destino) se deja el original.
-          if (!text || text === item.str.trim()) return [];
+          if (!text || text.toLowerCase() === block.str.trim().toLowerCase()) return [];
           return [
             {
               str: text,
-              x: item.x,
-              y: item.y,
-              width: item.width,
-              maxWidth: item.maxWidth,
-              height: item.height,
-              background: item.background,
-              color: item.color,
+              x: block.x,
+              yTop: block.yTop,
+              width: block.width,
+              maxWidth: block.maxWidth,
+              height: block.height,
+              maxHeight: block.maxHeight,
+              fontSize: block.fontSize,
+              lineCount: block.lineCount,
+              eraseRects: block.eraseRects,
+              background: block.background,
+              color: block.color,
+              bold: block.bold,
+              italic: block.italic,
+              serif: block.serif,
+              mono: block.mono,
+              align: block.align,
             },
           ];
         });
-        return { image: page.image, pageWidth: page.pageWidth, pageHeight: page.pageHeight, items };
+        return {
+          pageIndex: page.pageIndex,
+          pageWidth: page.pageWidth,
+          pageHeight: page.pageHeight,
+          blocks,
+        };
       };
 
-      const translatedPages: TranslatedPage[] = [];
+      const translatedPages: TranslatedPdfPage[] = [];
       for (let i = 0; i < selected.length; i += CONCURRENT_PAGES) {
         const batch = selected.slice(i, i + CONCURRENT_PAGES);
         // eslint-disable-next-line no-await-in-loop
@@ -340,21 +372,22 @@ export default function App() {
         setMessage(`Traduciendo… ${Math.min(i + batch.length, selected.length)}/${selected.length} páginas`);
       }
 
-      setMessage('Generando el PDF traducido…');
-      const blob = await generatePdf(translatedPages);
-      // Solo se renderizan las primeras 5 páginas para la vista previa (evita OOM).
-      const pageImages = (await renderPdfPages(await blob.arrayBuffer(), 5)).map((p) => p.image);
+      setMessage('Generando PDF vectorial (texto seleccionable)…');
+      const blob = await generateVectorPdf(sourceBytes, translatedPages);
+      const previews = await renderPdfPreviewImages(await blob.arrayBuffer(), 5);
 
       setResult({
         type: 'pdf',
         blobUrl: URL.createObjectURL(blob),
         downloadName: translatedPdfName(file.name),
         pageCount: selected.length,
-        totalPages: pages.length,
+        totalPages,
+        scannedPages,
+        outputBytes: blob.size,
         orientation:
           selected.length && selected[0].pageWidth >= selected[0].pageHeight ? 'landscape' : 'portrait',
-        texts: translatedPages.map((p) => p.items.map((i) => i.str).join('\n')),
-        pageImages,
+        texts: translatedPages.map((p) => p.blocks.map((b) => b.str).join('\n\n')),
+        pageImages: previews.map((p) => p.image),
       });
       setMessage('');
       setStatus('idle');
@@ -364,26 +397,30 @@ export default function App() {
     }
   }
 
-  async function translateImage(fileToTranslate: File | null = file) {
+  async function translateImage(
+    fileToTranslate: File | null = file,
+    targetLang: Lang = toLang,
+    sourceLang: string = fromLang
+  ) {
     if (!fileToTranslate) return;
-    const currentFile = fileToTranslate;
     setStatus('busy');
     setWarning('');
     setMessage('Reconociendo y traduciendo el texto de la imagen…');
     try {
       const { translateImageToCanvas, canvasToBlob } = await import('./services/image-translate');
-      const { canvas, text } = await translateImageToCanvas(currentFile, toLang, fromLang);
+      const { canvas, text } = await translateImageToCanvas(fileToTranslate, targetLang, sourceLang);
       if (!text.trim()) {
         setWarning('No se encontró texto que traducir en la imagen.');
         setStatus('idle');
         return;
       }
-      const blob = await canvasToBlob(canvas, currentFile.type || 'image/png');
-      const downloadName = translatedImageName(currentFile.name, blob.type);
+      const blob = await canvasToBlob(canvas, fileToTranslate.type || 'image/png');
+      const downloadName = translatedImageName(fileToTranslate.name, blob.type);
       setResult({
         type: 'image',
         blobUrl: URL.createObjectURL(blob),
         downloadName,
+        outputBytes: blob.size,
       });
       setMessage('');
       setStatus('idle');
@@ -402,11 +439,10 @@ export default function App() {
           </span>
           <div>
             <h1>
-              PDF Image Translator
+              PDF Image Translator <span className="version">{APP_VERSION}</span>
             </h1>
             <p className="sub">
-              Traduce PDFs de hasta {MAX_PAGES} páginas y imágenes; el resultado conserva el formato
-              original.
+              Traduce PDFs de hasta {MAX_PAGES} páginas (texto vectorial real) e imágenes conservando el formato original.
             </p>
           </div>
         </div>
@@ -418,8 +454,14 @@ export default function App() {
       </header>
 
       <main className="card">
-        <section className="drop-zone" onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop} onPaste={onPaste}>
-          <label className={classNames('drop-zone-label', { dragging })}>
+        <section
+          className={classNames('drop-zone', { dragging })}
+          onDragOver={onDragOver}
+          onDragLeave={onDragLeave}
+          onDrop={onDrop}
+          onPaste={onPaste}
+        >
+          <label className="drop-zone-label">
             <input
               ref={inputRef}
               type="file"
@@ -515,9 +557,9 @@ export default function App() {
                 </a>
               </div>
               <p className="orientation">
-                Orientación detectada:{' '}
-                <strong>{result.orientation === 'landscape' ? 'Horizontal / Apaisado' : 'Vertical'}</strong>{' '}
-                · la página se ajusta automáticamente para imprimir.
+                <strong>PDF vectorial (texto seleccionable)</strong> · {formatBytes(result.outputBytes)} · Orientación:{' '}
+                <strong>{result.orientation === 'landscape' ? 'Horizontal / Apaisado' : 'Vertical'}</strong>
+                {result.scannedPages > 0 ? ` · ${result.scannedPages} pág. con OCR` : ''}
               </p>
               {result.pageImages && result.pageImages.length > 0 && (
                 <div className="preview-scroll">
@@ -542,14 +584,16 @@ export default function App() {
                   Guardar imagen traducida
                 </a>
               </div>
-              <p className="muted">El texto traducido se dibujó sobre el original.</p>
+              <p className="muted">
+                El texto traducido se aplicó conservando el formato original ({formatBytes(result.outputBytes)}).
+              </p>
               <img className="preview" src={result.blobUrl} alt="Imagen traducida" />
             </section>
           ))}
       </main>
       <footer className="footer">
         <span className="footer-text">
-          PDF Image Translator V9 · Código abierto —{' '}
+          PDF Image Translator {APP_VERSION} · Código abierto —{' '}
           <a href="https://github.com/rserrano285-svg/RS-PDF-Image-Translator-Windows" target="_blank" rel="noopener noreferrer">
             Repositorio en GitHub
           </a>

@@ -1,13 +1,11 @@
 /**
- * Traducción con detección de idioma.
+ * Traducción gratuita y rápida con caché en memoria, timeouts y detección de idioma.
  *
- * Usa el endpoint público de Google (clients5.google.com), que permite CORS
- * desde el navegador y devuelve el idioma detectado, de modo que el texto que
- * ya está en el idioma de destino se deja intacto (antes se "retraducía" y se
- * empalmaba con el original).
- *
- * Para no hacer una petición por línea, las líneas del mismo idioma se envían
- * en un solo bloque separadas por saltos de línea (Google los conserva).
+ * - Usa los endpoints públicos de Google (`clients5.google.com`, fallback `translate.googleapis.com`)
+ *   y MyMemory como último respaldo.
+ * - Agrupa líneas en bloques y deduplica textos repetidos para reducir llamadas de red.
+ * - Respeta el idioma de origen elegido por el usuario (`from`), usando detección automática
+ *   únicamente cuando `from === 'auto'`.
  */
 
 export type Lang =
@@ -34,10 +32,40 @@ const GOOGLE_SINGLE_URL = 'https://translate.googleapis.com/translate_a/single?c
 const MYMEMORY_URL = 'https://api.mymemory.translated.net/get';
 const MAX_CHUNK = 1800;
 const MAX_CONCURRENT = 8;
+const REQUEST_TIMEOUT_MS = 10000;
+const MAX_CACHE_ENTRIES = 2000;
 const LETTER_RE = /\p{L}/u;
+const URL_OR_HANDLE_RE = /(?:https?:\/\/\S+|www\.\S+|\b[\p{L}\d.-]+\.(?:com|net|org|io|app|gov|edu)\b|@\w+)/giu;
 
 /* ------------------------------------------------------------------ */
-/* Concurrencia                                                        */
+/* Caché en memoria                                                    */
+/* ------------------------------------------------------------------ */
+
+const translationCache = new Map<string, string>();
+
+function cacheKey(text: string, from: string | null, to: Lang): string {
+  return `${from ?? 'auto'}|${to}|${text}`;
+}
+
+function cacheGet(text: string, from: string | null, to: Lang): string | undefined {
+  return translationCache.get(cacheKey(text, from, to));
+}
+
+function cacheSet(text: string, from: string | null, to: Lang, value: string): void {
+  if (translationCache.size >= MAX_CACHE_ENTRIES) {
+    const firstKey = translationCache.keys().next().value;
+    if (firstKey !== undefined) translationCache.delete(firstKey);
+  }
+  translationCache.set(cacheKey(text, from, to), value);
+}
+
+/** Limpia la caché en memoria (útil para pruebas). */
+export function clearTranslationCache(): void {
+  translationCache.clear();
+}
+
+/* ------------------------------------------------------------------ */
+/* Concurrencia y timeout                                              */
 /* ------------------------------------------------------------------ */
 
 let activeRequests = 0;
@@ -55,6 +83,15 @@ async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
     const next = waiters.shift();
     if (next) next();
   }
+}
+
+function fetchWithTimeout(url: string, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Response> {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
 /* ------------------------------------------------------------------ */
@@ -108,6 +145,24 @@ export function detectLanguage(text: string): Lang | null {
 }
 
 /* ------------------------------------------------------------------ */
+/* Protección de URLs y usuarios                                       */
+/* ------------------------------------------------------------------ */
+
+function protectTokens(text: string): { masked: string; restore: (translated: string) => string } {
+  const tokens: string[] = [];
+  const masked = text.replace(URL_OR_HANDLE_RE, (match) => {
+    const id = tokens.length;
+    tokens.push(match);
+    return `[[TK${id}]]`;
+  });
+  return {
+    masked,
+    restore: (translated: string) =>
+      translated.replace(/\[\[\s*TK\s*(\d+)\s*\]\]/gi, (m, idx: string) => tokens[Number(idx)] ?? m),
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* Peticiones                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -143,8 +198,8 @@ function parseGoogleReply(data: unknown): GoogleReply | null {
 }
 
 async function requestGoogle(text: string, from: string | 'auto', to: Lang): Promise<GoogleReply> {
-  const url = `${GOOGLE_URL}&sl=${from}&tl=${to}&q=${encodeURIComponent(text)}`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+  const url = `${GOOGLE_URL}&sl=${encodeURIComponent(from)}&tl=${encodeURIComponent(to)}&q=${encodeURIComponent(text)}`;
+  const res = await fetchWithTimeout(url);
   if (!res.ok) throw new Error(`Traducción HTTP ${res.status}`);
   const reply = parseGoogleReply(await res.json());
   if (!reply) throw new Error('Respuesta de traducción no reconocida');
@@ -152,8 +207,8 @@ async function requestGoogle(text: string, from: string | 'auto', to: Lang): Pro
 }
 
 async function requestGoogleSingle(text: string, from: string | 'auto', to: Lang): Promise<GoogleReply> {
-  const url = `${GOOGLE_SINGLE_URL}&sl=${from}&tl=${to}&q=${encodeURIComponent(text)}`;
-  const res = await fetch(url);
+  const url = `${GOOGLE_SINGLE_URL}&sl=${encodeURIComponent(from)}&tl=${encodeURIComponent(to)}&q=${encodeURIComponent(text)}`;
+  const res = await fetchWithTimeout(url);
   if (!res.ok) throw new Error(`Traducción HTTP ${res.status}`);
   const reply = parseGoogleReply(await res.json());
   if (!reply) throw new Error('Respuesta de traducción no reconocida');
@@ -161,8 +216,8 @@ async function requestGoogleSingle(text: string, from: string | 'auto', to: Lang
 }
 
 async function requestMyMemory(text: string, from: string, to: Lang): Promise<string> {
-  const url = `${MYMEMORY_URL}?q=${encodeURIComponent(text)}&langpair=${from}|${to}`;
-  const res = await fetch(url);
+  const url = `${MYMEMORY_URL}?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(from)}|${encodeURIComponent(to)}`;
+  const res = await fetchWithTimeout(url);
   if (!res.ok) throw new Error(`Traducción HTTP ${res.status}`);
   const data = (await res.json()) as { responseData?: { translatedText?: string } };
   return data.responseData?.translatedText ?? '';
@@ -189,27 +244,51 @@ function normalizeTarget(to: string): Lang {
   return LANG_CODES.has(to) ? (to as Lang) : 'es';
 }
 
+function normalizeSource(from?: string): Lang | null {
+  if (!from || from === 'auto') return null;
+  return LANG_CODES.has(from) ? (from as Lang) : null;
+}
+
 async function translateOne(text: string, from: string | null, to: Lang): Promise<string> {
+  const cached = cacheGet(text, from, to);
+  if (cached !== undefined) return cached;
+
+  const { masked, restore } = protectTokens(text);
+  const store = (raw: string): string => {
+    const clean = restore(raw).trim();
+    if (clean && !looksLikeError(clean)) {
+      cacheSet(text, from, to, clean);
+      return clean;
+    }
+    return text;
+  };
+
   try {
-    const reply = await withSlot(() => requestGoogle(text, from ?? 'auto', to));
-    if (reply.detected === to) return text; // ya estaba en el idioma de destino
-    const translated = reply.text.trim();
-    if (translated && !looksLikeError(translated)) return translated;
+    const reply = await withSlot(() => requestGoogle(masked, from ?? 'auto', to));
+    if (from === null && reply.detected === to) {
+      cacheSet(text, from, to, text);
+      return text;
+    }
+    const result = store(reply.text);
+    if (result !== text || reply.text.trim()) return result;
   } catch {
     // Se intenta con los respaldos.
   }
   try {
-    const reply = await withSlot(() => requestGoogleSingle(text, from ?? 'auto', to));
-    if (reply.detected === to) return text;
-    const translated = reply.text.trim();
-    if (translated && !looksLikeError(translated)) return translated;
+    const reply = await withSlot(() => requestGoogleSingle(masked, from ?? 'auto', to));
+    if (from === null && reply.detected === to) {
+      cacheSet(text, from, to, text);
+      return text;
+    }
+    const result = store(reply.text);
+    if (result !== text || reply.text.trim()) return result;
   } catch {
     // Se intenta con MyMemory.
   }
   try {
     const source: string = from ?? (to === 'es' ? 'en' : 'es');
-    const translated = (await withSlot(() => requestMyMemory(text, source, to))).trim();
-    if (translated && !looksLikeError(translated)) return translated;
+    const translated = await withSlot(() => requestMyMemory(masked, source, to));
+    return store(translated);
   } catch {
     // Sin traducción: se conserva el original.
   }
@@ -221,7 +300,7 @@ async function translateOne(text: string, from: string | null, to: Lang): Promis
 /* ------------------------------------------------------------------ */
 
 interface PendingLine {
-  index: number;
+  indices: number[];
   text: string;
   from: string | null;
 }
@@ -249,13 +328,16 @@ async function translateBlock(block: PendingLine[], from: string | null, to: Lan
     return [await translateOne(block[0].text, from, to)];
   }
   try {
-    const joined = block.map((line) => line.text).join('\n');
+    const protectedItems = block.map((line) => protectTokens(line.text));
+    const joined = protectedItems.map((p) => p.masked).join('\n');
     const reply = await withSlot(() => requestGoogle(joined, from ?? 'auto', to));
     const parts = reply.text.split('\n');
     if (parts.length === block.length) {
       return parts.map((part, i) => {
-        const text = part.trim();
-        return text || block[i].text;
+        const text = protectedItems[i].restore(part).trim();
+        const final = text && !looksLikeError(text) ? text : block[i].text;
+        cacheSet(block[i].text, from, to, final);
+        return final;
       });
     }
   } catch {
@@ -265,38 +347,58 @@ async function translateBlock(block: PendingLine[], from: string | null, to: Lan
 }
 
 /**
- * Traduce una lista de líneas manteniendo el orden. Devuelve la misma cantidad
- * de elementos; las líneas que ya están en el idioma destino (o que no tienen
- * letras) se devuelven sin cambios.
+ * Traduce una lista de textos manteniendo el orden. Deduplica cadenas repetidas,
+ * usa caché en memoria y devuelve la misma cantidad de elementos.
  */
-export async function translateLines(lines: string[], to: Lang): Promise<string[]> {
+export async function translateLines(lines: string[], to: Lang, from = 'auto'): Promise<string[]> {
   const target = normalizeTarget(to);
+  const explicitFrom = normalizeSource(from);
   const out = [...lines];
-  const pending: PendingLine[] = [];
+
+  if (explicitFrom === target) return out;
+
+  const dedup = new Map<string, PendingLine>();
 
   lines.forEach((line, index) => {
     const text = line.trim();
     if (!text || !LETTER_RE.test(text)) return;
     if (!isTranslatable(text)) return;
-    const detected = detectLanguage(text);
-    if (detected === target) return;
-    pending.push({ index, text, from: detected });
+
+    const effectiveFrom = explicitFrom ?? detectLanguage(text);
+    if (explicitFrom === null && effectiveFrom === target) return;
+
+    const cached = cacheGet(text, effectiveFrom, target);
+    if (cached !== undefined) {
+      if (cached !== text) out[index] = cached;
+      return;
+    }
+
+    const key = cacheKey(text, effectiveFrom, target);
+    const existing = dedup.get(key);
+    if (existing) {
+      existing.indices.push(index);
+    } else {
+      dedup.set(key, { indices: [index], text, from: effectiveFrom });
+    }
   });
+
+  const pending = Array.from(dedup.values());
   if (!pending.length) return out;
 
   const known = pending.filter((line) => line.from !== null);
   const unknown = pending.filter((line) => line.from === null);
-
   const tasks: Promise<void>[] = [];
 
   for (const lang of Array.from(new Set(known.map((line) => line.from).filter((l): l is string => !!l)))) {
     const group = known.filter((line) => line.from === lang);
     for (const block of chunkLines(group, MAX_CHUNK)) {
       tasks.push(
-        translateBlock(block, lang, to).then((translated) => {
+        translateBlock(block, lang, target).then((translated) => {
           block.forEach((line, i) => {
             const text = translated[i]?.trim();
-            if (text && text !== line.text) out[line.index] = text;
+            if (text && text !== line.text) {
+              for (const idx of line.indices) out[idx] = text;
+            }
           });
         })
       );
@@ -305,10 +407,12 @@ export async function translateLines(lines: string[], to: Lang): Promise<string[
 
   for (const block of chunkLines(unknown, MAX_CHUNK)) {
     tasks.push(
-      Promise.all(block.map((line) => translateOne(line.text, null, to))).then((translated) => {
+      Promise.all(block.map((line) => translateOne(line.text, null, target))).then((translated) => {
         block.forEach((line, i) => {
           const text = translated[i]?.trim();
-          if (text && text !== line.text) out[line.index] = text;
+          if (text && text !== line.text) {
+            for (const idx of line.indices) out[idx] = text;
+          }
         });
       })
     );
@@ -318,9 +422,9 @@ export async function translateLines(lines: string[], to: Lang): Promise<string[
   return out;
 }
 
-export async function translateText(text: string, to: string): Promise<string> {
+export async function translateText(text: string, to: string, from = 'auto'): Promise<string> {
   const target = normalizeTarget(to);
   if (!text.trim()) return '';
-  const [translated] = await translateLines([text], target);
+  const [translated] = await translateLines([text], target, from);
   return translated;
 }

@@ -1,5 +1,5 @@
 import { createWorker } from 'tesseract.js';
-import { ocrImage, ocrLanguages } from './ocr';
+import { ocrImage, ocrLanguages, terminateOcrWorkers } from './ocr';
 
 jest.mock('tesseract.js', () => ({
   createWorker: jest.fn(),
@@ -31,20 +31,29 @@ describe('ocrLanguages', () => {
   });
 });
 
-describe('ocrImage', () => {
-  beforeEach(() => {
+describe('ocrImage con pool de workers', () => {
+  beforeEach(async () => {
+    await terminateOcrWorkers();
     mockedCreateWorker.mockReset();
     mockedCreateWorker.mockImplementation(async () => fakeWorker() as never);
   });
 
-  it('crea el worker con el idioma de origen solicitado', async () => {
-    await ocrImage(new Blob(['x'], { type: 'image/png' }), { source: 'es' });
+  afterAll(async () => {
+    await terminateOcrWorkers();
+  });
+
+  it('reutiliza el mismo worker para llamadas consecutivas del mismo idioma', async () => {
+    await ocrImage(new Blob(['a'], { type: 'image/png' }), { source: 'es' });
+    await ocrImage(new Blob(['b'], { type: 'image/png' }), { source: 'es', psm: '6' });
+    expect(mockedCreateWorker).toHaveBeenCalledTimes(1);
     expect(mockedCreateWorker).toHaveBeenCalledWith(['spa']);
   });
 
-  it('crea el worker con varios idiomas en modo automático', async () => {
-    await ocrImage(new Blob(['x'], { type: 'image/png' }), { source: 'auto' });
-    const langs = mockedCreateWorker.mock.calls[0][0] as string[];
-    expect(langs.length).toBeGreaterThan(1);
+  it('crea un worker separado cuando cambia el idioma', async () => {
+    await ocrImage(new Blob(['a'], { type: 'image/png' }), { source: 'es' });
+    await ocrImage(new Blob(['b'], { type: 'image/png' }), { source: 'auto' });
+    expect(mockedCreateWorker).toHaveBeenCalledTimes(2);
+    const secondLangs = mockedCreateWorker.mock.calls[1][0] as string[];
+    expect(secondLangs.length).toBeGreaterThan(1);
   });
 });

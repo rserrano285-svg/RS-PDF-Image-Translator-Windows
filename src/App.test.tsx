@@ -6,9 +6,10 @@ beforeEach(() => {
   document.documentElement.classList.remove('dark');
 });
 
-test('renders the translator app header', () => {
+test('renders the translator app header with V10 badge', () => {
   render(<App />);
   expect(screen.getByText('PDF Image Translator')).toBeInTheDocument();
+  expect(screen.getByText('V10')).toBeInTheDocument();
 });
 
 test('opens in dark mode by default', () => {

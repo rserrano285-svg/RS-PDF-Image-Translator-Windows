@@ -1,31 +1,17 @@
 import { ocrImage, type OcrLine, type OcrWord } from './ocr';
-import { detectLanguage, translateLines, translateText, type Lang } from './translate';
+import { detectLanguage, translateLines, type Lang } from './translate';
 
-function loadImage(blob: Blob): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(blob);
-    const img = new Image();
-    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('No se pudo cargar la imagen')); };
-    img.src = url;
-  });
-}
+/* ------------------------------------------------------------------ */
+/* Tipos y utilidades básicas                                          */
+/* ------------------------------------------------------------------ */
 
-export function shouldUseLineBlocks(lines: OcrWord[], height: number, minimumLines = 12): boolean {
-  if (height <= 0 || lines.length < minimumLines) return false;
-  const typicalHeight = medianOf(lines.map((line) => line.h));
-  const top = Math.min(...lines.map((line) => line.y0));
-  const bottom = Math.max(...lines.map((line) => line.y1));
-  return typicalHeight <= height * 0.05 && bottom - top >= height * 0.3;
-}
-
-interface Color {
+export interface Color {
   r: number;
   g: number;
   b: number;
 }
 
-interface WordLine {
+export interface WordLine {
   items: OcrWord[];
   x: number;
   x1: number;
@@ -41,26 +27,35 @@ interface NormalizedOcrLine extends OcrWord {
   drawX?: number;
 }
 
-/** 'center' si las líneas del párrafo están centradas (bordes izquierdos distintos, centros iguales). */
-function alignOf(p: WordLine): 'left' | 'center' {
-  const ls = p.lines ?? [];
-  if (ls.length < 3) return 'left';
-  const width = Math.max(1, p.x1 - p.x);
-  const lefts = ls.map((l) => l.x);
-  const centers = ls.map((l) => (l.x + l.x1) / 2).sort((a, b) => a - b);
-  const medCenter = centers[Math.floor(centers.length / 2)];
-  const leftSpread = Math.max(...lefts) - Math.min(...lefts);
-  const nearCenter = ls.filter((l) => Math.abs((l.x + l.x1) / 2 - medCenter) <= width * 0.03).length / ls.length;
-  // Bordes izquierdos muy distintos pero casi todas las líneas con el mismo centro = texto centrado.
-  return leftSpread > width * 0.05 && nearCenter >= 0.6 ? 'center' : 'left';
+interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 interface ColorSegment {
   text: string;
+  wordCount: number;
   color: Color;
-  x0: number;
-  x1: number;
-  out: string;
+  hasStroke: boolean;
+  strokeColor: Color;
+}
+
+function loadImage(blob: Blob): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('No se pudo cargar la imagen'));
+    };
+    img.src = url;
+  });
 }
 
 function toHex(c: Color): string {
@@ -69,12 +64,35 @@ function toHex(c: Color): string {
 }
 
 function luminance(c: Color): number {
-  // getImageData devuelve canales 0-255; normalizamos a 0-1 para los umbrales.
   return (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
 }
 
 function distance(a: Color, b: Color): number {
   return Math.abs(a.r - b.r) + Math.abs(a.g - b.g) + Math.abs(a.b - b.b);
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function medianOf(values: number[]): number {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function trimmedMedianColor(samples: Color[]): Color {
+  if (!samples.length) return { r: 255, g: 255, b: 255 };
+  const lums = samples.map(luminance);
+  const medLum = medianOf(lums);
+  // Descartamos extremos que suelen ser píxeles de letras vecinas.
+  const filtered = samples.filter((c) => Math.abs(luminance(c) - medLum) <= 0.25);
+  const pool = filtered.length >= Math.max(3, samples.length * 0.35) ? filtered : samples;
+  return {
+    r: medianOf(pool.map((c) => c.r)),
+    g: medianOf(pool.map((c) => c.g)),
+    b: medianOf(pool.map((c) => c.b)),
+  };
 }
 
 function readPixels(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number) {
@@ -90,58 +108,162 @@ function readPixels(ctx: CanvasRenderingContext2D, x: number, y: number, w: numb
   }
 }
 
-/** Color dominante de una zona: con exclude se obtiene la tinta, sin él el fondo. */
-function modeColor(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, exclude?: Color, tol = 0): Color | null {
-  const area = readPixels(ctx, x, y, w, h);
-  if (!area) return null;
-  const buckets = new Map<string, { count: number; r: number; g: number; b: number }>();
-  let total = 0;
-  const stepX = Math.max(1, Math.floor(area.w / 80));
-  const stepY = Math.max(1, Math.floor(area.h / 20));
-  for (let py = 0; py < area.h; py += stepY) {
-    for (let px = 0; px < area.w; px += stepX) {
-      const i = (py * area.w + px) * 4;
-      if (area.data[i + 3] < 200) continue;
-      total += 1;
-      const c = { r: area.data[i], g: area.data[i + 1], b: area.data[i + 2] };
-      if (exclude && distance(c, exclude) < tol) continue;
-      const key = `${c.r >> 4}-${c.g >> 4}-${c.b >> 4}`;
-      const bucket = buckets.get(key) ?? { count: 0, r: 0, g: 0, b: 0 };
-      bucket.count += 1;
-      bucket.r += c.r;
-      bucket.g += c.g;
-      bucket.b += c.b;
-      buckets.set(key, bucket);
-    }
-  }
-  const best = Array.from(buckets.values()).sort((a, b) => b.count - a.count)[0];
-  if (!best || !total) return null;
-  if (exclude && best.count / total < 0.012) return null;
-  return { r: best.r / best.count, g: best.g / best.count, b: best.b / best.count };
+/* ------------------------------------------------------------------ */
+/* Clasificación y filtros generales                                   */
+/* ------------------------------------------------------------------ */
+
+export function shouldUseLineBlocks(lines: OcrWord[], height: number, minimumLines = 12): boolean {
+  if (height <= 0 || lines.length < minimumLines) return false;
+  const typicalHeight = medianOf(lines.map((line) => line.h));
+  const top = Math.min(...lines.map((line) => line.y0));
+  const bottom = Math.max(...lines.map((line) => line.y1));
+  return typicalHeight <= height * 0.05 && bottom - top >= height * 0.3;
 }
 
-/** Filtra ruido del OCR, agrupa en líneas y luego en párrafos completos. */
+export function isHandleOrBrand(text: string): boolean {
+  const t = text.trim();
+  if (/\s/.test(t)) return false;
+  return (
+    /^[@#]\w+$/.test(t) ||
+    /\.(com|net|org|io|app|gov|edu)\b/i.test(t) ||
+    /^https?:\/\//i.test(t) ||
+    /^www\./i.test(t)
+  );
+}
+
+function isUrlLine(text: string): boolean {
+  return /(?:https?:\/\/|www\.)/iu.test(text) || /\b[\p{L}\d.-]+\.(?:com|net|org|io|app|gov|edu)\b/iu.test(text);
+}
+
+function isSocialMetadataLine(text: string): boolean {
+  return /@\S+/u.test(text) && (/\b\d+\s?[smhdw]\b/iu.test(text) || text.trim().split(/\s+/).length <= 8);
+}
+
+function isScreenshotMarker(text: string): boolean {
+  return /^ALT(?:\s+\S+){0,3}$/iu.test(text.trim());
+}
+
+export function isLikelyOcrNoise(text: string): boolean {
+  const words = text.match(/\p{L}+/gu) ?? [];
+  if (!words.length) return true;
+  const shortWords = words.filter((word) => Array.from(word).length <= 2);
+  const singleLetters = words.filter((word) => Array.from(word).length === 1).map((word) => word.toLocaleLowerCase());
+  if (words.length >= 4 && shortWords.length >= 3 && new Set(singleLetters).size < singleLetters.length) return true;
+  // Fragmentos muy cortos con mayoría de letras sueltas (ej. "U N Y E").
+  if (words.length >= 3 && singleLetters.length / words.length >= 0.6) return true;
+  return false;
+}
+
+const FUNCTION_WORDS = new Set([
+  'the', 'of', 'in', 'on', 'at', 'to', 'for', 'and', 'or', 'a', 'an', 'is', 'are', 'was', 'were',
+  'by', 'with', 'from', 'off', 'last', 'your', 'my', 'our', 'this', 'that', 'not', 'but', 'all',
+  'can', 'will', 'would', 'should', 'could', 'when', 'where', 'what', 'how', 'why', 'out',
+]);
+
+/** Etiqueta corta de nombre propio ("Beverly Hills", "Long Beach", "LAX"): no se traduce. */
+function isProperNameLabel(text: string): boolean {
+  const tokens = text.split(/\s+/).filter(Boolean);
+  if (tokens.length < 1 || tokens.length > 4) return false;
+  const cleaned = tokens.map((t) => t.replace(/[^\p{L}\p{N}'’-]/gu, '')).filter(Boolean);
+  if (!cleaned.length || cleaned.some((t) => FUNCTION_WORDS.has(t.toLowerCase()))) return false;
+  return cleaned.every((t) => /^\p{Lu}\p{Ll}[\p{L}'’-]*$/u.test(t) || /^\p{Lu}{2,4}$/u.test(t));
+}
+
+function looksLikeText(str: string): boolean {
+  const tokens = str.split(/\s+/).filter(Boolean);
+  if (!tokens.length) return false;
+  const alpha = tokens.filter((t) => (t.match(/\p{L}/gu) ?? []).length >= 2 && /^[\p{L}\p{N}'’.,!?¿¡:;"“”()-]+$/u.test(t));
+  const ratio = alpha.length / tokens.length;
+  if (detectLanguage(str) !== null && alpha.length >= 2 && ratio >= 0.6) return true;
+  const avgLen = alpha.reduce((acc, t) => acc + t.length, 0) / Math.max(1, alpha.length);
+  return alpha.length >= 3 && ratio >= 0.75 && avgLen >= 3.5;
+}
+
+function isMostlyUpper(text: string): boolean {
+  const letters = text.match(/\p{L}/gu) ?? [];
+  if (letters.length < 4) return false;
+  const upper = letters.filter((ch) => ch === ch.toUpperCase() && ch !== ch.toLowerCase()).length;
+  return upper / letters.length > 0.8;
+}
+
+function overlapsMostly(a: OcrWord, b: OcrWord): boolean {
+  const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+  const inter = ix * iy;
+  const smaller = Math.min(a.w * a.h, b.w * b.h);
+  return smaller > 0 && inter / smaller > 0.35;
+}
+
+/** Fusiona detecciones repetidas de distintas pasadas conservando la de mayor confianza. */
+export function dedupeOcrWords(words: OcrWord[]): OcrWord[] {
+  const sorted = [...words].sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
+  const out: OcrWord[] = [];
+  for (const word of sorted) {
+    if (out.some((existing) => overlapsMostly(existing, word))) continue;
+    out.push(word);
+  }
+  return out;
+}
+
+/** El OCR secundario siempre lee la copia original; el principal puede leer la de trabajo. */
+export function ocrCanvasFor(
+  stage: 'primary' | 'secondary',
+  working: HTMLCanvasElement,
+  source: HTMLCanvasElement
+): HTMLCanvasElement {
+  return stage === 'secondary' ? source : working;
+}
+
+function coveredFraction(rect: Rect, boxes: Rect[]): number {
+  const area = Math.max(1, rect.w * rect.h);
+  let covered = 0;
+  for (const b of boxes) {
+    const ix = Math.max(0, Math.min(rect.x + rect.w, b.x + b.w) - Math.max(rect.x, b.x));
+    const iy = Math.max(0, Math.min(rect.y + rect.h, b.y + b.h) - Math.max(rect.y, b.y));
+    covered += ix * iy;
+  }
+  return Math.min(1, covered / area);
+}
+
+/* ------------------------------------------------------------------ */
+/* Agrupación en líneas y párrafos                                     */
+/* ------------------------------------------------------------------ */
+
+function alignOf(p: WordLine): 'left' | 'center' {
+  const ls = p.lines ?? [];
+  if (ls.length < 3) return 'left';
+  const width = Math.max(1, p.x1 - p.x);
+  const lefts = ls.map((l) => l.x);
+  const centers = ls.map((l) => (l.x + l.x1) / 2).sort((a, b) => a - b);
+  const medCenter = centers[Math.floor(centers.length / 2)];
+  const leftSpread = Math.max(...lefts) - Math.min(...lefts);
+  const nearCenter = ls.filter((l) => Math.abs((l.x + l.x1) / 2 - medCenter) <= width * 0.04).length / ls.length;
+  return leftSpread > width * 0.05 && nearCenter >= 0.6 ? 'center' : 'left';
+}
+
 function groupWordLines(words: OcrWord[], relaxed = false): WordLine[] {
   const passes = (word: OcrWord): boolean => {
-      const letters = (word.str.match(/\p{L}/gu) ?? []).length;
-      const hasDigit = /\d/.test(word.str);
-      if (relaxed) return word.h >= 10 && (letters >= 1 || hasDigit);
-      // Los números sueltos ("19") suelen leerse con menos confianza que las letras.
-      const minConf = letters === 0 && hasDigit ? 40 : 65;
-      return (word.confidence ?? 100) >= minConf && word.h >= 10 && (letters >= 2 || hasDigit);
-    };
+    const letters = (word.str.match(/\p{L}/gu) ?? []).length;
+    const hasDigit = /\d/.test(word.str);
+    if (relaxed) return word.h >= 10 && (word.confidence ?? 100) >= 45 && (letters >= 2 || hasDigit);
+    const minConf = letters === 0 && hasDigit ? 45 : 62;
+    return (word.confidence ?? 100) >= minConf && word.h >= 10 && (letters >= 2 || hasDigit);
+  };
+
   const accepted = words.filter(passes);
+
   if (!relaxed) {
-    // Palabras con confianza algo menor (ej. "could've") se recuperan si están pegadas a palabras seguras de su línea;
-    // sin esto, la frase llegaba al traductor con huecos.
+    // Recuperamos palabras algo menos seguras que están pegadas a palabras fiables en su misma línea.
     const vOverlap = (a: OcrWord, b: OcrWord) => Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
     const hGap = (a: OcrWord, b: OcrWord) => Math.max(a.x, b.x) - Math.min(a.x + a.w, b.x + b.w);
-    const pending = words.filter((w) => !accepted.includes(w) && (w.confidence ?? 100) >= 35 && w.h >= 10 && /[\p{L}\d]/u.test(w.str));
-    for (let round = 0; round < 6 && pending.length; round += 1) {
+    const pending = words.filter(
+      (w) => !accepted.includes(w) && (w.confidence ?? 100) >= 35 && w.h >= 10 && /[\p{L}\d]/u.test(w.str)
+    );
+    for (let round = 0; round < 5 && pending.length; round += 1) {
       let changed = false;
       for (let i = pending.length - 1; i >= 0; i -= 1) {
         const w = pending[i];
-        if (accepted.some((a) => vOverlap(a, w) >= 0.6 * Math.min(a.h, w.h) && hGap(a, w) <= 2.5 * Math.max(a.h, w.h))) {
+        if (accepted.some((a) => vOverlap(a, w) >= 0.6 * Math.min(a.h, w.h) && hGap(a, w) <= 2.2 * Math.max(a.h, w.h))) {
           accepted.push(w);
           pending.splice(i, 1);
           changed = true;
@@ -150,26 +272,22 @@ function groupWordLines(words: OcrWord[], relaxed = false): WordLine[] {
       if (!changed) break;
     }
   }
-  const items = accepted
-    .sort((a, b) => a.y0 - b.y0 || a.x - b.x);
+
+  const items = accepted.sort((a, b) => a.y0 - b.y0 || a.x - b.x);
   const lines: WordLine[] = [];
+
   for (const item of items) {
     let best: WordLine | null = null;
     let bestOverlap = 0;
     for (const line of lines) {
-      // Misma línea = se solapan verticalmente (las cajas del OCR varían mucho en títulos con
-      // sombra) y las letras tienen un tamaño parecido ("119" gigante no absorbe el resto).
       const overlap = Math.min(line.y1, item.y1) - Math.max(line.y0, item.y0);
       const frac = overlap / Math.max(1, Math.min(item.h, line.y1 - line.y0));
-      // Mediana "baja": una palabra con la caja inflada por la sombra no debe distorsionar la línea.
       const hs = line.items.map((i) => i.h).sort((a, b) => a - b);
       const lineMedH = hs[Math.floor((hs.length - 1) / 2)];
       const sizeRatio = Math.max(item.h, lineMedH) / Math.max(1, Math.min(item.h, lineMedH));
-      // Una cifra gigante ("119") no se une a texto de otro tamaño, ni al revés.
       const digitsOnly = (str: string) => !/\p{L}/u.test(str);
-      const numberVsText = digitsOnly(item.str) || line.items.every((i) => digitsOnly(i.str));
-      const maxRatio = numberVsText ? 1.4 : 2.2;
-      if (frac >= 0.5 && sizeRatio <= maxRatio && frac > bestOverlap) {
+      const maxRatio = digitsOnly(item.str) || line.items.every((i) => digitsOnly(i.str)) ? 1.45 : 2.1;
+      if (frac >= 0.48 && sizeRatio <= maxRatio && frac > bestOverlap) {
         best = line;
         bestOverlap = frac;
       }
@@ -193,11 +311,12 @@ function groupWordLines(words: OcrWord[], relaxed = false): WordLine[] {
       });
     }
   }
-  // Una "línea" del OCR puede cruzar toda la imagen (varias etiquetas del mapa, una leyenda con
-  // puntos de colores...). Se parte donde hay un hueco mayor a ~1.2 veces la altura del texto.
+
+  // Separa columnas o etiquetas de mapa cuando hay un hueco horizontal grande.
   const splitLines: WordLine[] = [];
   for (const line of lines) {
     line.items.sort((a, b) => a.x - b.x);
+    const medH = medianOf(line.items.map((i) => i.h));
     let group: OcrWord[] = [];
     const flush = () => {
       if (!group.length) return;
@@ -214,30 +333,40 @@ function groupWordLines(words: OcrWord[], relaxed = false): WordLine[] {
     };
     for (const it of line.items) {
       const last = group[group.length - 1];
-      if (last && it.x - (last.x + last.w) > Math.max(20, medianOf(line.items.map((i) => i.h)) * 1.2)) flush();
+      if (last && it.x - (last.x + last.w) > Math.max(20, medH * 1.25)) flush();
       group.push(it);
     }
     flush();
   }
-  lines.length = 0;
-  lines.push(...splitLines);
-  lines.sort((a, b) => a.y0 - b.y0 || a.x - b.x);
+
+  splitLines.sort((a, b) => a.y0 - b.y0 || a.x - b.x);
   const paragraphs: WordLine[] = [];
-  for (const line of lines) {
+  for (const line of splitLines) {
     let target: WordLine | null = null;
-    for (let i = paragraphs.length - 1; i >= 0 && i >= paragraphs.length - 8; i -= 1) {
-      const prev = paragraphs[i];
-      const gap = line.y0 - prev.y1;
-      const leftAligned = Math.abs(line.x - prev.x) < Math.max(24, (prev.x1 - prev.x) * 0.15);
-      const widest = Math.max(prev.x1 - prev.x, line.x1 - line.x);
-      const centered = Math.abs((line.x + line.x1) / 2 - (prev.x + prev.x1) / 2) < Math.max(24, widest * 0.04);
-      const sameColumn = leftAligned || centered;
-      if (!(gap >= -4 && gap <= prev.h * (relaxed || centered ? 1.0 : 0.75) && sameColumn)) continue;
-      // Es el párrafo contiguo; si el tamaño de letra es muy distinto, NO se une (ni se salta al de más arriba).
-      const sizeOk = Math.max(prev.h, line.h) / Math.max(1, Math.min(prev.h, line.h)) <= 1.5;
-      if (sizeOk) target = prev;
-      break;
+    const lineText = line.items.map((i) => i.str).join(' ').trim();
+    const isMeta = isSocialMetadataLine(lineText) || isUrlLine(lineText) || isScreenshotMarker(lineText);
+
+    if (!isMeta) {
+      for (let i = paragraphs.length - 1; i >= 0 && i >= paragraphs.length - 8; i -= 1) {
+        const prev = paragraphs[i];
+        const prevText = prev.items.map((it) => it.str).join(' ').trim();
+        if (isSocialMetadataLine(prevText) || isUrlLine(prevText) || isScreenshotMarker(prevText)) continue;
+
+        const gap = line.y0 - prev.y1;
+        const leftAligned = Math.abs(line.x - prev.x) < Math.max(24, (prev.x1 - prev.x) * 0.14);
+        const widest = Math.max(prev.x1 - prev.x, line.x1 - line.x);
+        const centered = Math.abs((line.x + line.x1) / 2 - (prev.x + prev.x1) / 2) < Math.max(24, widest * 0.05);
+        if (!leftAligned && !centered) continue;
+        if (gap < -6 || gap > prev.h * (relaxed || centered ? 1.0 : 0.8)) continue;
+
+        const sizeRatio = Math.max(prev.h, line.h) / Math.max(1, Math.min(prev.h, line.h));
+        if (sizeRatio > 1.45) break;
+
+        target = prev;
+        break;
+      }
     }
+
     if (target) {
       target.items.push(...line.items);
       (target.lines ??= []).push({ x: line.x, x1: line.x1 });
@@ -251,11 +380,7 @@ function groupWordLines(words: OcrWord[], relaxed = false): WordLine[] {
   return paragraphs;
 }
 
-/**
- * Dos bloques cuyas cajas se solapan son el mismo texto detectado dos veces (o una
- * frase partida por el OCR). Se unen ANTES de borrar/dibujar para que el párrafo
- * se traduzca y se componga una sola vez.
- */
+/** Une bloques contiguos partidos por el OCR antes de borrar/dibujar. */
 export function mergeOverlappingParagraphs(paragraphs: WordLine[]): WordLine[] {
   const out: WordLine[] = [];
   for (const source of [...paragraphs].sort((a, b) => a.y0 - b.y0 || a.x - b.x)) {
@@ -269,13 +394,11 @@ export function mergeOverlappingParagraphs(paragraphs: WordLine[]): WordLine[] {
         const iy = Math.max(0, Math.min(current.y1, q.y1) - Math.max(current.y0, q.y0));
         const smaller = Math.min((current.x1 - current.x) * (current.y1 - current.y0), (q.x1 - q.x) * (q.y1 - q.y0));
         const overlaps = smaller > 0 && (ix * iy) / smaller > 0.18;
-        // El OCR suele partir una frase entre dos líneas ("You see where" / "done better...").
-        // Si el bloque de arriba no termina en signo y el de abajo está pegado, es el MISMO
-        // párrafo: se unen para traducirlo y dibujarlo una sola vez.
+
         const gap = current.y0 - q.y1;
         const sharedX = Math.min(current.x1, q.x1) - Math.max(current.x, q.x);
-        const upperText = q.items.map((i) => i.str).join(' ').replace(/\s+/g, ' ').trim();
-        const currentText = current.items.map((i) => i.str).join(' ').replace(/\s+/g, ' ').trim();
+        const upperText = q.items.map((it) => it.str).join(' ').replace(/\s+/g, ' ').trim();
+        const currentText = current.items.map((it) => it.str).join(' ').replace(/\s+/g, ' ').trim();
         const continues =
           (gap >= -6 || overlaps) &&
           gap <= Math.max(10, q.h * 1.25) &&
@@ -317,68 +440,241 @@ export function preserveTextLineBlocks(words: NormalizedOcrLine[]): WordLine[] {
   }));
 }
 
-/** Divide una línea en tramos de igual color (etiqueta roja + texto blanco). */
-function colorSegments(line: WordLine, ctx: CanvasRenderingContext2D): ColorSegment[] {
-  const segments: ColorSegment[] = [];
-  // Se respeta el orden de lectura (línea por línea, de izquierda a derecha).
-  const words = line.items;
+export function normalizeOcrLines(lines: OcrLine[], words: OcrWord[]): NormalizedOcrLine[] {
+  const grouped = lines.map(() => [] as OcrWord[]);
   for (const word of words) {
-    const x = Math.max(0, word.x - 1);
-    const y = Math.max(0, word.y0 - 1);
-    const w = Math.min(word.w + 2, ctx.canvas.width - x);
-    const h = Math.min(word.h + 2, ctx.canvas.height - y);
-    const bg = modeColor(ctx, x, y, w, h) ?? { r: 0, g: 0, b: 0 };
-    const ink = modeColor(ctx, x, y, w, h, bg, 70);
-    const color = ink ?? (luminance(bg) < 0.5 ? { r: 255, g: 255, b: 255 } : { r: 10, g: 10, b: 10 });
+    if (word.h < 8 || (word.confidence ?? 100) < 20 || !/[\p{L}\p{N}]/u.test(word.str)) continue;
+    const center = (word.y0 + word.y1) / 2;
+    let closestIndex = -1;
+    let closestDistance = Infinity;
+    lines.forEach((line, index) => {
+      const overlap = Math.min(line.y + line.h, word.y1) - Math.max(line.y, word.y0);
+      const dist = Math.abs(line.y + line.h / 2 - center);
+      if (overlap > 0 && dist < closestDistance) {
+        closestIndex = index;
+        closestDistance = dist;
+      }
+    });
+    if (closestIndex >= 0) grouped[closestIndex].push(word);
+  }
+
+  return lines.map((line, index) => {
+    const assigned = grouped[index].sort((a, b) => a.x - b.x);
+    if (!assigned.length) {
+      return { str: line.str, x: line.x, y0: line.y, y1: line.y + line.h, w: line.w, h: line.h, confidence: 100 };
+    }
+    const medianHeight = medianOf(assigned.map((w) => w.h));
+    const cleaned = assigned.filter(
+      (w) =>
+        !(w.str.length <= 2 && !/\p{N}/u.test(w.str) && (w.confidence ?? 100) < 80 && w.h < medianHeight * 0.85)
+    );
+    const retained = cleaned.length ? cleaned : assigned;
+    const first = retained[0];
+    const last = retained[retained.length - 1];
+    const firstReliable = retained.find((w) => (w.confidence ?? 100) >= 60);
+    const leftNoise = line.x < first.x - Math.max(24, medianHeight * 1.5);
+    const drawX = leftNoise
+      ? first.x
+      : firstReliable && first.x < firstReliable.x - Math.max(24, medianHeight * 1.5) && (first.confidence ?? 100) < 45
+        ? firstReliable.x
+        : undefined;
+    const boxX = drawX ?? first.x;
+    return {
+      str: retained.map((w) => w.str).join(' ').replace(/\s+([,.;:!?])/g, '$1'),
+      x: boxX,
+      y0: Math.min(...retained.map((w) => w.y0)),
+      y1: Math.max(...retained.map((w) => w.y1)),
+      w: Math.max(1, last.x + last.w - boxX),
+      h: medianHeight,
+      confidence: Math.round(medianOf(retained.map((w) => w.confidence ?? 100))),
+      drawX,
+    };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Muestreo de color, contorno y borrado inteligente                   */
+/* ------------------------------------------------------------------ */
+
+function sampleRingColors(ctx: CanvasRenderingContext2D, bx: number, by: number, bw: number, bh: number): Color[] {
+  const cw = ctx.canvas.width;
+  const ch = ctx.canvas.height;
+  const x = Math.max(0, Math.floor(bx));
+  const y = Math.max(0, Math.floor(by));
+  const w = Math.min(cw - x, Math.ceil(bw));
+  const h = Math.min(ch - y, Math.ceil(bh));
+  const samples: Color[] = [];
+  const t = 3;
+
+  const pushStrip = (sx: number, sy: number, sw: number, sh: number, stepX: number, stepY: number) => {
+    const area = readPixels(ctx, sx, sy, sw, sh);
+    if (!area) return;
+    for (let py = 0; py < area.h; py += stepY) {
+      for (let px = 0; px < area.w; px += stepX) {
+        const i = (py * area.w + px) * 4;
+        if (area.data[i + 3] > 200) samples.push({ r: area.data[i], g: area.data[i + 1], b: area.data[i + 2] });
+      }
+    }
+  };
+
+  if (y - t >= 0) pushStrip(x, y - t, w, t, Math.max(1, Math.floor(w / 24)), 1);
+  if (y + h + t <= ch) pushStrip(x, y + h, w, t, Math.max(1, Math.floor(w / 24)), 1);
+  if (x - t >= 0) pushStrip(x - t, y, t, h, 1, Math.max(1, Math.floor(h / 12)));
+  if (x + w + t <= cw) pushStrip(x + w, y, t, h, 1, Math.max(1, Math.floor(h / 12)));
+  return samples;
+}
+
+/**
+ * Detecta tinta real (evitando sombras/antialiasing) y si la palabra tiene contorno
+ * oscuro/claro (ej. titulares blancos con borde negro en pósters).
+ */
+function sampleWordInk(
+  sourceCtx: CanvasRenderingContext2D,
+  word: OcrWord,
+  bg: Color
+): { color: Color; hasStroke: boolean; strokeColor: Color } {
+  const area = readPixels(sourceCtx, word.x, word.y0, word.w, word.h);
+  const defaultInk: Color = luminance(bg) < 0.5 ? { r: 255, g: 255, b: 255 } : { r: 15, g: 15, b: 15 };
+  const defaultStroke: Color = luminance(defaultInk) > 0.5 ? { r: 10, g: 10, b: 10 } : { r: 255, g: 255, b: 255 };
+  if (!area) return { color: defaultInk, hasStroke: false, strokeColor: defaultStroke };
+
+  const buckets = new Map<string, { count: number; r: number; g: number; b: number; dist: number; lum: number }>();
+  let total = 0;
+  let darkCount = 0;
+  let brightCount = 0;
+
+  const stepX = Math.max(1, Math.floor(area.w / 60));
+  const stepY = Math.max(1, Math.floor(area.h / 20));
+  for (let py = 0; py < area.h; py += stepY) {
+    for (let px = 0; px < area.w; px += stepX) {
+      const i = (py * area.w + px) * 4;
+      if (area.data[i + 3] < 200) continue;
+      total += 1;
+      const c: Color = { r: area.data[i], g: area.data[i + 1], b: area.data[i + 2] };
+      const lum = luminance(c);
+      if (lum < 0.16) darkCount += 1;
+      if (lum > 0.82) brightCount += 1;
+
+      const dist = distance(c, bg);
+      if (dist < 95) continue;
+      const key = `${c.r >> 4}-${c.g >> 4}-${c.b >> 4}`;
+      const bucket = buckets.get(key) ?? { count: 0, r: 0, g: 0, b: 0, dist, lum };
+      bucket.count += 1;
+      bucket.r += c.r;
+      bucket.g += c.g;
+      bucket.b += c.b;
+      buckets.set(key, bucket);
+    }
+  }
+
+  if (!total) return { color: defaultInk, hasStroke: false, strokeColor: defaultStroke };
+
+  // Ponderamos contraste y frecuencia para nunca elegir gris oscuro de sombra sobre fondo negro.
+  const ranked = Array.from(buckets.values())
+    .filter((b) => b.count / total >= 0.025)
+    .sort((a, b) => b.count * Math.pow(b.dist, 0.85) - a.count * Math.pow(a.dist, 0.85));
+
+  const best = ranked[0];
+  if (!best) return { color: defaultInk, hasStroke: false, strokeColor: defaultStroke };
+
+  let color: Color = { r: best.r / best.count, g: best.g / best.count, b: best.b / best.count };
+  // Si el fondo es oscuro y el mejor color también resultó oscuro, forzamos blanco legible.
+  if (luminance(bg) < 0.35 && luminance(color) < 0.45) {
+    const brightAlt = ranked.find((b) => b.lum > 0.65);
+    color = brightAlt
+      ? { r: brightAlt.r / brightAlt.count, g: brightAlt.g / brightAlt.count, b: brightAlt.b / brightAlt.count }
+      : { r: 255, g: 255, b: 255 };
+  }
+
+  // Titular con contorno: presencia fuerte tanto de relleno claro/saturado como de borde negro.
+  const brightFrac = brightCount / total;
+  const darkFrac = darkCount / total;
+  const hasStroke = word.h >= 22 && darkFrac >= 0.14 && brightFrac >= 0.14;
+  return { color, hasStroke, strokeColor: { r: 12, g: 12, b: 12 } };
+}
+
+/** Agrupa palabras en tramos de color SOLO cuando el color cambia de forma real (nunca por antialiasing). */
+function detectColorSegments(p: WordLine, sourceCtx: CanvasRenderingContext2D, bg: Color): ColorSegment[] {
+  const segments: ColorSegment[] = [];
+  for (const word of p.items) {
+    const { color, hasStroke, strokeColor } = sampleWordInk(sourceCtx, word, bg);
     const last = segments[segments.length - 1];
-    if (last && distance(last.color, color) < 70) {
-      last.text += (last.text ? ' ' : '') + word.str;
-      last.x1 = word.x + word.w;
+    if (last && distance(last.color, color) < 115) {
+      last.text += ` ${word.str}`;
+      last.wordCount += 1;
+      if (hasStroke) last.hasStroke = true;
     } else {
-      segments.push({ text: word.str, color, x0: word.x, x1: word.x + word.w, out: '' });
+      segments.push({ text: word.str, wordCount: 1, color, hasStroke, strokeColor });
     }
   }
   return segments;
 }
 
-const FONT_NORMAL = (size: number, bold: boolean) => `${bold ? 'bold ' : ''}${size}px "Segoe UI", Arial, Helvetica, sans-serif`;
-const FONT_HEADLINE = (size: number) => `${size}px Impact, "Arial Narrow", "Arial Black", sans-serif`;
-
-type FontMaker = (size: number) => string;
-
-function lerp(a: number, b: number, t: number): number {
-  return a + (b - a) * t;
-}
-
-function isMostlyUpper(text: string): boolean {
-  const letters = text.match(/\p{L}/gu) ?? [];
-  if (letters.length < 4) return false;
-  const upper = letters.filter((ch) => ch === ch.toUpperCase() && ch !== ch.toLowerCase()).length;
-  return upper / letters.length > 0.8;
-}
-
-/** Elige el color de tinta: el original si contrasta con el fondo; si no, negro o blanco. */
-function pickInk(ink: Color, bg: Color): Color {
-  if (distance(ink, bg) >= 170) return ink;
-  return luminance(bg) < 0.5 ? { r: 255, g: 255, b: 255 } : { r: 10, g: 10, b: 10 };
-}
-
-function averageColor(data: Uint8ClampedArray, indexes: number[]): Color | null {
-  let r = 0, g = 0, b = 0, n = 0;
-  for (const i of indexes) {
-    if (data[i + 3] < 200) continue;
-    r += data[i]; g += data[i + 1]; b += data[i + 2]; n += 1;
+/**
+ * Reparte una frase YA traducida (con contexto completo!) entre los tramos de color
+ * originales en proporción al número de palabras de cada tramo.
+ * Así nunca se traduce palabra por palabra ("Seguir the dinero") y se conservan los resaltados.
+ */
+export function distributeTranslationAcrossSegments(
+  translatedText: string,
+  segments: Array<{ wordCount: number; color: Color; hasStroke?: boolean; strokeColor?: Color }>
+): Array<{ text: string; color: Color; hasStroke: boolean; strokeColor: Color }> {
+  const words = translatedText.trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const defaultStroke: Color = { r: 12, g: 12, b: 12 };
+  if (segments.length <= 1 || words.length === 1) {
+    const seg = segments[0];
+    return [{ text: words.join(' '), color: seg.color, hasStroke: !!seg.hasStroke, strokeColor: seg.strokeColor ?? defaultStroke }];
   }
-  return n ? { r: r / n, g: g / n, b: b / n } : null;
+
+  const totalOrig = Math.max(1, segments.reduce((acc, s) => acc + s.wordCount, 0));
+  const out: Array<{ text: string; color: Color; hasStroke: boolean; strokeColor: Color }> = [];
+  let cursor = 0;
+
+  segments.forEach((seg, idx) => {
+    const isLast = idx === segments.length - 1;
+    const share = isLast ? words.length - cursor : Math.max(1, Math.round((seg.wordCount / totalOrig) * words.length));
+    const end = isLast ? words.length : Math.min(words.length - (segments.length - 1 - idx), cursor + share);
+    const slice = words.slice(cursor, Math.max(cursor, end));
+    cursor = Math.max(cursor, end);
+    if (slice.length) {
+      out.push({
+        text: slice.join(' '),
+        color: seg.color,
+        hasStroke: !!seg.hasStroke,
+        strokeColor: seg.strokeColor ?? defaultStroke,
+      });
+    }
+  });
+  return out;
+}
+
+function drawRoundedRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
 }
 
 /**
- * Borra el texto original SIN pintar un rectángulo blanco.
- * - Fondo liso: relleno sólido con la mediana del borde.
- * - Fondo con foto/degradado: se interpola entre los cuatro bordes del cuadro.
- * Devuelve el color de fondo aproximado para elegir el color del texto nuevo.
+ * Borra el texto original leyendo SIEMPRE desde `sourceCtx` (inmutable):
+ * - Fondo liso: relleno sólido exacto.
+ * - Degradado suave: interpolación limpia entre bordes filtrados.
+ * - Foto / mapa complejo: tarjeta translúcida redondeada (estilo Google Translate),
+ *   evitando los borrones tipo "código de barras".
  */
-function eraseBox(ctx: CanvasRenderingContext2D, bx: number, by: number, bw: number, bh: number): Color {
+function eraseBoxFromSource(
+  ctx: CanvasRenderingContext2D,
+  sourceCtx: CanvasRenderingContext2D,
+  bx: number,
+  by: number,
+  bw: number,
+  bh: number
+): Color {
   const cw = ctx.canvas.width;
   const ch = ctx.canvas.height;
   const x = Math.max(0, Math.floor(bx));
@@ -387,95 +683,85 @@ function eraseBox(ctx: CanvasRenderingContext2D, bx: number, by: number, bw: num
   const h = Math.min(ch - y, Math.ceil(bh));
   if (w <= 1 || h <= 1) return { r: 255, g: 255, b: 255 };
 
-  const t = 2; // grosor de la tira de muestreo fuera del cuadro
-  const leftArea = x - t >= 0 ? readPixels(ctx, x - t, y, t, h) : null;
-  const rightArea = x + w + t <= cw ? readPixels(ctx, x + w, y, t, h) : null;
-  const topArea = y - t >= 0 ? readPixels(ctx, x, y - t, w, t) : null;
-  const bottomArea = y + h + t <= ch ? readPixels(ctx, x, y + h, w, t) : null;
-
-  const L: Array<Color | null> = [];
-  const R: Array<Color | null> = [];
-  const T: Array<Color | null> = [];
-  const B: Array<Color | null> = [];
-  for (let py = 0; py < h; py += 1) {
-    if (leftArea) {
-      const idx: number[] = [];
-      for (let k = 0; k < leftArea.w; k += 1) idx.push((py * leftArea.w + k) * 4);
-      L.push(averageColor(leftArea.data, idx));
-    } else L.push(null);
-    if (rightArea) {
-      const idx: number[] = [];
-      for (let k = 0; k < rightArea.w; k += 1) idx.push((py * rightArea.w + k) * 4);
-      R.push(averageColor(rightArea.data, idx));
-    } else R.push(null);
-  }
-  for (let px = 0; px < w; px += 1) {
-    if (topArea) {
-      const idx: number[] = [];
-      for (let k = 0; k < topArea.h; k += 1) idx.push((k * topArea.w + px) * 4);
-      T.push(averageColor(topArea.data, idx));
-    } else T.push(null);
-    if (bottomArea) {
-      const idx: number[] = [];
-      for (let k = 0; k < bottomArea.h; k += 1) idx.push((k * bottomArea.w + px) * 4);
-      B.push(averageColor(bottomArea.data, idx));
-    } else B.push(null);
-  }
-
-  const all = [...L, ...R, ...T, ...B].filter((c): c is Color => c !== null);
-  if (!all.length) {
+  const ring = sampleRingColors(sourceCtx, x, y, w, h);
+  if (!ring.length) {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(x, y, w, h);
     return { r: 255, g: 255, b: 255 };
   }
-  const lums = all.map(luminance);
-  const spread = Math.max(...lums) - Math.min(...lums);
-  const median = (key: 'r' | 'g' | 'b') => all.map((c) => c[key]).sort((a, b) => a - b)[Math.floor(all.length / 2)];
-  const solid: Color = { r: median('r'), g: median('g'), b: median('b') };
 
-  // spread está en 0-1: menos de 0.18 se considera fondo liso.
-  if (spread < 0.18) {
+  const solid = trimmedMedianColor(ring);
+  const lums = ring.map(luminance).sort((a, b) => a - b);
+  const p10 = lums[Math.floor(lums.length * 0.1)];
+  const p90 = lums[Math.floor(lums.length * 0.9)];
+  const spread = p90 - p10;
+
+  // 1) Fondo liso (capturas, documentos, banners planos, fondos negros).
+  if (spread < 0.14) {
     ctx.fillStyle = toHex(solid);
     ctx.fillRect(x, y, w, h);
     return solid;
   }
 
-  const out = ctx.createImageData(w, h);
-  for (let py = 0; py < h; py += 1) {
-    const ty = h > 1 ? py / (h - 1) : 0;
-    const left = L[py] ?? R[py];
-    const right = R[py] ?? L[py];
-    for (let px = 0; px < w; px += 1) {
-      const tx = w > 1 ? px / (w - 1) : 0;
-      const top = T[px] ?? B[px];
-      const bottom = B[px] ?? T[px];
-      const horiz = left && right ? { r: lerp(left.r, right.r, tx), g: lerp(left.g, right.g, tx), b: lerp(left.b, right.b, tx) } : null;
-      const vert = top && bottom ? { r: lerp(top.r, bottom.r, ty), g: lerp(top.g, bottom.g, ty), b: lerp(top.b, bottom.b, ty) } : null;
-      const c =
-        horiz && vert
-          ? { r: (horiz.r + vert.r) / 2, g: (horiz.g + vert.g) / 2, b: (horiz.b + vert.b) / 2 }
-          : horiz ?? vert ?? solid;
-      const i = (py * w + px) * 4;
-      out.data[i] = c.r;
-      out.data[i + 1] = c.g;
-      out.data[i + 2] = c.b;
-      out.data[i + 3] = 255;
-    }
+  // 2) Degradado suave (baja variación entre esquinas/tiras) — nunca barras sobre texto/fotos.
+  if (spread < 0.3) {
+    const topStrip = readPixels(sourceCtx, x, Math.max(0, y - 3), w, 3);
+    const botStrip = readPixels(sourceCtx, x, Math.min(ch - 3, y + h), w, 3);
+    const cColors = (strip: ReturnType<typeof readPixels>) => {
+      if (!strip) return solid;
+      const list: Color[] = [];
+      for (let px = 0; px < strip.w; px += Math.max(1, Math.floor(strip.w / 12))) {
+        const i = px * 4;
+        if (strip.data[i + 3] > 200) list.push({ r: strip.data[i], g: strip.data[i + 1], b: strip.data[i + 2] });
+      }
+      return trimmedMedianColor(list);
+    };
+    const topC = cColors(topStrip);
+    const botC = cColors(botStrip);
+    const grad = ctx.createLinearGradient(x, y, x, y + h);
+    grad.addColorStop(0, toHex(topC));
+    grad.addColorStop(1, toHex(botC));
+    ctx.fillStyle = grad;
+    ctx.fillRect(x, y, w, h);
+    return {
+      r: lerp(topC.r, botC.r, 0.5),
+      g: lerp(topC.g, botC.g, 0.5),
+      b: lerp(topC.b, botC.b, 0.5),
+    };
   }
-  ctx.putImageData(out, x, y);
-  return solid;
+
+  // 3) Foto, póster o mapa complejo: tarjeta limpia y legible estilo Google Translate.
+  const isDark = luminance(solid) < 0.52;
+  const backdrop: Color = isDark ? { r: 16, g: 20, b: 28 } : { r: 248, g: 250, b: 252 };
+  ctx.save();
+  drawRoundedRect(ctx, x, y, w, h, Math.min(10, Math.max(4, Math.min(w, h) * 0.14)));
+  ctx.fillStyle = `rgba(${backdrop.r}, ${backdrop.g}, ${backdrop.b}, 0.88)`;
+  ctx.fill();
+  ctx.restore();
+  return backdrop;
 }
+
+/* ------------------------------------------------------------------ */
+/* Renderizado de texto con búsqueda binaria y soporte de contorno     */
+/* ------------------------------------------------------------------ */
+
+const FONT_NORMAL = (size: number, bold: boolean) => `${bold ? 'bold ' : ''}${size}px "Segoe UI", Arial, Helvetica, sans-serif`;
+const FONT_HEADLINE = (size: number) => `${size}px Impact, "Arial Narrow", "Arial Black", sans-serif`;
+
+type FontMaker = (size: number) => string;
 
 interface Run {
   text: string;
   color: Color;
+  hasStroke: boolean;
+  strokeColor: Color;
 }
 
-/**
- * Dibuja el párrafo traducido palabra por palabra, conservando el color de cada tramo
- * (por ejemplo "FORMER" en amarillo y el resto en blanco) y ajustando el tamaño de fuente
- * con búsqueda binaria para que quepa en el ancho y alto disponibles.
- */
+function pickInk(ink: Color, bg: Color): Color {
+  if (distance(ink, bg) >= 170) return ink;
+  return luminance(bg) < 0.5 ? { r: 255, g: 255, b: 255 } : { r: 15, g: 15, b: 15 };
+}
+
 function drawFlow(
   ctx: CanvasRenderingContext2D,
   runs: Run[],
@@ -489,14 +775,23 @@ function drawFlow(
   dry = false,
   opts: { align?: 'left' | 'center'; lineFactor?: number } = {}
 ): number {
-  const lineFactor = opts.lineFactor ?? 1.1;
-  const tokens: Array<{ t: string; color: Color }> = [];
+  const lineFactor = opts.lineFactor ?? 1.12;
+  const tokens: Array<{ t: string; color: Color; hasStroke: boolean; strokeColor: Color }> = [];
   for (const run of runs) {
-    for (const t of run.text.split(/\s+/).filter(Boolean)) tokens.push({ t, color: run.color });
+    for (const t of run.text.split(/\s+/).filter(Boolean)) {
+      tokens.push({ t, color: run.color, hasStroke: run.hasStroke, strokeColor: run.strokeColor });
+    }
   }
   if (!tokens.length) return 0;
 
-  interface Placed { t: string; color: Color; w: number }
+  interface Placed {
+    t: string;
+    color: Color;
+    hasStroke: boolean;
+    strokeColor: Color;
+    w: number;
+  }
+
   const layout = (size: number): { rows: Placed[][]; space: number } => {
     ctx.font = font(size);
     const space = ctx.measureText(' ').width;
@@ -518,14 +813,16 @@ function drawFlow(
     if (current.length) rows.push(current);
     return { rows, space };
   };
-  const rowWidth = (row: Placed[], space: number) => row.reduce((acc, p) => acc + p.w, 0) + space * Math.max(0, row.length - 1);
-  const fits = (size: number, l: { rows: Placed[][]; space: number }) =>
-    l.rows.every((row) => rowWidth(row, l.space) <= maxWidth) && l.rows.length * size * lineFactor <= maxHeight;
 
-  let lo = 6;
-  let hi = Math.max(6, Math.min(baseSize, 220));
-  let bestSize = 6;
-  let best = layout(6);
+  const rowWidth = (row: Placed[], space: number) =>
+    row.reduce((acc, p) => acc + p.w, 0) + space * Math.max(0, row.length - 1);
+  const fits = (size: number, l: { rows: Placed[][]; space: number }) =>
+    l.rows.every((row) => rowWidth(row, l.space) <= maxWidth + 0.5) && l.rows.length * size * lineFactor <= maxHeight;
+
+  let lo = 7;
+  let hi = Math.max(7, Math.min(baseSize, 220));
+  let bestSize = 7;
+  let best = layout(7);
   const atHi = layout(hi);
   if (fits(hi, atHi)) {
     bestSize = hi;
@@ -538,7 +835,9 @@ function drawFlow(
         bestSize = mid;
         best = l;
         lo = mid;
-      } else hi = mid;
+      } else {
+        hi = mid;
+      }
     }
   }
 
@@ -548,9 +847,16 @@ function drawFlow(
   const lineHeight = bestSize * lineFactor;
   best.rows.forEach((row, index) => {
     const y = Math.min(ctx.canvas.height - 2, top + bestSize * 0.92 + index * lineHeight);
-    let cx = opts.align === 'center' ? x + (maxWidth - rowWidth(row, best.space)) / 2 : x;
+    let cx = opts.align === 'center' ? x + Math.max(0, (maxWidth - rowWidth(row, best.space)) / 2) : x;
     for (const p of row) {
-      ctx.fillStyle = toHex(pickInk(p.color, bg));
+      const fill = pickInk(p.color, bg);
+      if (p.hasStroke && bestSize >= 18) {
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = Math.max(2, bestSize * 0.12);
+        ctx.strokeStyle = toHex(p.strokeColor);
+        ctx.strokeText(p.t, cx, y);
+      }
+      ctx.fillStyle = toHex(fill);
       ctx.fillText(p.t, cx, y);
       cx += p.w + best.space;
     }
@@ -559,7 +865,7 @@ function drawFlow(
 }
 
 /* ------------------------------------------------------------------ */
-/* OCR                                                                 */
+/* Preprocesamiento OCR y pasadas adaptativas (rápidas)                */
 /* ------------------------------------------------------------------ */
 
 function invertedCopy(source: HTMLCanvasElement): HTMLCanvasElement {
@@ -579,7 +885,6 @@ function invertedCopy(source: HTMLCanvasElement): HTMLCanvasElement {
   return copy;
 }
 
-/** Aísla el texto claro (blanco o amarillo) sobre fondos oscuros: lo deja negro sobre blanco para el OCR. */
 function brightTextMask(source: HTMLCanvasElement): HTMLCanvasElement {
   const copy = document.createElement('canvas');
   copy.width = source.width;
@@ -590,12 +895,16 @@ function brightTextMask(source: HTMLCanvasElement): HTMLCanvasElement {
   const img = c.getImageData(0, 0, copy.width, copy.height);
   const d = img.data;
   for (let i = 0; i < d.length; i += 4) {
-    const r = d[i], g = d[i + 1], b = d[i + 2];
+    const r = d[i];
+    const g = d[i + 1];
+    const b = d[i + 2];
     const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     const yellow = r > 190 && g > 140 && b < 110;
-    const colorful = Math.max(r, g, b) > 170 && Math.max(r, g, b) - Math.min(r, g, b) > 110; // rojo, naranja, verde...
-    const v = lum > 175 || yellow || colorful ? 0 : 255;
-    d[i] = v; d[i + 1] = v; d[i + 2] = v; d[i + 3] = 255;
+    const v = lum > 175 || yellow ? 0 : 255;
+    d[i] = v;
+    d[i + 1] = v;
+    d[i + 2] = v;
+    d[i + 3] = 255;
   }
   c.putImageData(img, 0, 0);
   return copy;
@@ -607,107 +916,12 @@ interface ScaledOcr {
   words: OcrWord[];
 }
 
-export function normalizeOcrLines(lines: OcrLine[], words: OcrWord[]): NormalizedOcrLine[] {
-  const grouped = lines.map(() => [] as OcrWord[]);
-  for (const word of words) {
-    if (word.h < 8 || (word.confidence ?? 100) < 15 || !/[\p{L}\p{N}]/u.test(word.str)) continue;
-    const center = (word.y0 + word.y1) / 2;
-    let closestIndex = -1;
-    let closestDistance = Infinity;
-    lines.forEach((line, index) => {
-      const overlap = Math.min(line.y + line.h, word.y1) - Math.max(line.y, word.y0);
-      const distance = Math.abs(line.y + line.h / 2 - center);
-      if (overlap > 0 && distance < closestDistance) {
-        closestIndex = index;
-        closestDistance = distance;
-      }
-    });
-    if (closestIndex >= 0) grouped[closestIndex].push(word);
-  }
-
-  const normalized = lines.map((line, index) => {
-    const assigned = grouped[index].sort((a, b) => a.x - b.x);
-    if (!assigned.length) {
-      return { str: line.str, x: line.x, y0: line.y, y1: line.y + line.h, w: line.w, h: line.h, confidence: 100 };
-    }
-
-    const medianHeight = medianOf(assigned.map((word) => word.h));
-    const cleaned = assigned.filter((word) =>
-      !(
-        word.str.length <= 2 &&
-        !/\p{N}/u.test(word.str) &&
-        (word.confidence ?? 100) < 80 &&
-        word.h < medianHeight * 0.85
-      )
-    );
-    const retained = cleaned.length ? cleaned : assigned;
-    const first = retained[0];
-    const last = retained[retained.length - 1];
-    const wordText = splitOcrVerbWords(retained.map((word) => word.str).join(' ').replace(/\s+([,.;:!?])/g, '$1'));
-    const sourceTokens = line.str.split(/\s+/).filter((token) => /[\p{L}\p{N}]/u.test(token));
-    const sourceText = splitOcrVerbWords(sourceTokens.join(' ').replace(/\s+([,.;:!?])/g, '$1'));
-    const text = sourceTokens.length > assigned.length ? sourceText : wordText;
-    const y0 = Math.min(...retained.map((word) => word.y0));
-    const y1 = Math.max(...retained.map((word) => word.y1));
-    const firstReliable = retained.find((word) => (word.confidence ?? 100) >= 60);
-    const leftNoise = line.x < first.x - Math.max(24, medianHeight * 1.5);
-    const drawX =
-      leftNoise
-        ? first.x
-        : firstReliable &&
-            first.x < firstReliable.x - Math.max(24, medianHeight * 1.5) &&
-            (first.confidence ?? 100) < 45
-          ? firstReliable.x
-          : undefined;
-    const boxX = drawX ?? first.x;
-    return {
-      str: text,
-      x: boxX,
-      y0,
-      y1,
-      w: last.x + last.w - boxX,
-      h: medianOf(retained.map((word) => word.h)),
-      confidence: 100,
-      drawX,
-    };
-  });
-
-  const typicalHeight = medianOf(normalized.map((line) => line.h));
-  return normalized.map((line, index) => {
-    if (line.drawX === undefined) return line;
-    const peers = normalized.filter(
-      (peer, peerIndex) =>
-        peerIndex !== index &&
-        Math.abs((peer.y0 + peer.y1) / 2 - (line.y0 + line.y1) / 2) <= typicalHeight * 4 &&
-        Math.abs(peer.x - line.x) <= typicalHeight * 3
-    );
-    const anchors = new Map<number, number[]>();
-    for (const peer of peers) {
-      const key = Math.round(peer.x / 8) * 8;
-      anchors.set(key, [...(anchors.get(key) ?? []), peer.x]);
-    }
-    const repeatedAnchor = Array.from(anchors.entries())
-      .filter(([, values]) => values.length >= 2)
-      .sort((a, b) => b[1].length - a[1].length)[0];
-    if (!repeatedAnchor) return line;
-    const anchor = medianOf(repeatedAnchor[1]);
-    if (Math.abs(anchor - line.x) > typicalHeight * 2.5) return line;
-    const right = line.x + line.w;
-    return { ...line, x: anchor, w: right - anchor, drawX: anchor };
-  });
-}
-
-function splitOcrVerbWords(text: string): string {
-  return text.replace(/\b([A-Z][a-z]{2,})([A-Z][a-z]{3,}(?:ing|ed))\b/g, '$1 $2');
-}
-
-/** OCR con la imagen ampliada (hasta 1600 px de ancho) y coordenadas devueltas a la escala original. */
 async function ocrAtScale(
   canvas: HTMLCanvasElement,
   mode: 'normal' | 'invert' | 'bright',
   source: string
 ): Promise<ScaledOcr> {
-  const scale = canvas.width >= 1600 ? 1 : Math.min(3, 1600 / Math.max(1, canvas.width));
+  const scale = canvas.width >= 1600 ? 1 : Math.min(2.5, 1600 / Math.max(1, canvas.width));
   const work = document.createElement('canvas');
   work.width = Math.max(1, Math.round(canvas.width * scale));
   work.height = Math.max(1, Math.round(canvas.height * scale));
@@ -715,8 +929,12 @@ async function ocrAtScale(
   if (!wctx) throw new Error('Canvas no disponible');
   wctx.imageSmoothingQuality = 'high';
   wctx.drawImage(canvas, 0, 0, work.width, work.height);
-  const result = await ocrImage(mode === 'invert' ? invertedCopy(work) : mode === 'bright' ? brightTextMask(work) : work, { source });
+
+  const input = mode === 'invert' ? invertedCopy(work) : mode === 'bright' ? brightTextMask(work) : work;
+  const result = await ocrImage(input, { source });
   const k = 1 / scale;
+  work.width = 0;
+  work.height = 0;
   return {
     text: result.text,
     lines: result.lines.map((l) => ({ str: l.str, x: l.x * k, y: l.y * k, w: l.w * k, h: l.h * k })),
@@ -732,424 +950,22 @@ async function ocrAtScale(
   };
 }
 
-/** OCR de una franja (texto claro aislado, ampliado, con margen blanco) para encontrar líneas vecinas que se escaparon. */
-function applyMeanGrayContrast(
-  ctx: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-  factor: number
-): void {
-  const image = ctx.getImageData(0, 0, width, height);
-  const pixels = image.data;
-  let total = 0;
-  const count = width * height;
-  for (let i = 0; i < pixels.length; i += 4) {
-    const gray = Math.round(pixels[i] * 0.299 + pixels[i + 1] * 0.587 + pixels[i + 2] * 0.114);
-    pixels[i] = gray;
-    pixels[i + 1] = gray;
-    pixels[i + 2] = gray;
-    total += gray;
+function averageLuminance(ctx: CanvasRenderingContext2D): number {
+  const area = readPixels(ctx, 0, 0, ctx.canvas.width, ctx.canvas.height);
+  if (!area) return 1;
+  let sum = 0;
+  let count = 0;
+  const step = Math.max(4, Math.floor((area.w * area.h) / 4000)) * 4;
+  for (let i = 0; i < area.data.length; i += step) {
+    sum += (0.2126 * area.data[i] + 0.7152 * area.data[i + 1] + 0.0722 * area.data[i + 2]) / 255;
+    count += 1;
   }
-  const mean = total / count;
-  for (let i = 0; i < pixels.length; i += 4) {
-    const value = mean + factor * (pixels[i] - mean);
-    pixels[i] = value;
-    pixels[i + 1] = value;
-    pixels[i + 2] = value;
-  }
-  ctx.putImageData(image, 0, 0);
-}
-
-function applyGrayThreshold(
-  ctx: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-  threshold: number
-): void {
-  const image = ctx.getImageData(0, 0, width, height);
-  const pixels = image.data;
-  const histogram = new Uint32Array(256);
-  for (let i = 0; i < pixels.length; i += 4) {
-    const gray = Math.round(pixels[i] * 0.299 + pixels[i + 1] * 0.587 + pixels[i + 2] * 0.114);
-    pixels[i] = gray;
-    pixels[i + 1] = gray;
-    pixels[i + 2] = gray;
-    histogram[gray] += 1;
-  }
-  const cut = 0;
-  let low = 0;
-  let high = 255;
-  let cumulative = 0;
-  while (low < 255 && cumulative + histogram[low] <= cut) {
-    cumulative += histogram[low];
-    low += 1;
-  }
-  cumulative = 0;
-  while (high > 0 && cumulative + histogram[high] <= cut) {
-    cumulative += histogram[high];
-    high -= 1;
-  }
-  const range = Math.max(1, high - low);
-  for (let i = 0; i < pixels.length; i += 4) {
-    const stretched = ((pixels[i] - low) * 255) / range;
-    const value = stretched > threshold ? 255 : 0;
-    pixels[i] = value;
-    pixels[i + 1] = value;
-    pixels[i + 2] = value;
-  }
-  ctx.putImageData(image, 0, 0);
-}
-
-async function ocrRegion(
-  canvas: HTMLCanvasElement,
-  r: { x: number; y: number; w: number; h: number },
-  textH: number,
-  source: string,
-  psmOverride?: string,
-  enhancement: 'css' | 'mean-contrast' | 'threshold' = 'css',
-  charWhitelist?: string
-): Promise<OcrWord[]> {
-  const scale = Math.min(3, Math.max(0.5, 120 / Math.max(1, textH)));
-  const crop = document.createElement('canvas');
-  crop.width = Math.max(1, Math.round(r.w * scale));
-  crop.height = Math.max(1, Math.round(r.h * scale));
-  const cctx = crop.getContext('2d');
-  if (!cctx) return [];
-  cctx.imageSmoothingQuality = 'high';
-  if (enhancement === 'threshold') {
-    const raw = document.createElement('canvas');
-    raw.width = Math.max(1, Math.round(r.w));
-    raw.height = Math.max(1, Math.round(r.h));
-    const rawCtx = raw.getContext('2d');
-    if (!rawCtx) return [];
-    rawCtx.drawImage(canvas, r.x, r.y, r.w, r.h, 0, 0, raw.width, raw.height);
-    applyGrayThreshold(rawCtx, raw.width, raw.height, 145);
-    cctx.drawImage(raw, 0, 0, crop.width, crop.height);
-  } else {
-    cctx.drawImage(canvas, r.x, r.y, r.w, r.h, 0, 0, crop.width, crop.height);
-  }
-  const enhanced = document.createElement('canvas');
-  enhanced.width = crop.width;
-  enhanced.height = crop.height;
-  const enhancedCtx = enhanced.getContext('2d');
-  if (!enhancedCtx) return [];
-  if (enhancement === 'mean-contrast') {
-    enhancedCtx.drawImage(crop, 0, 0);
-    applyMeanGrayContrast(enhancedCtx, enhanced.width, enhanced.height, 1.7);
-  } else if (enhancement === 'threshold') {
-    enhancedCtx.drawImage(crop, 0, 0);
-  } else {
-    enhancedCtx.filter = 'grayscale(1) contrast(1.5)';
-    enhancedCtx.drawImage(crop, 0, 0);
-    enhancedCtx.filter = 'none';
-  }
-  const pad = 24;
-  const work = document.createElement('canvas');
-  work.width = crop.width + pad * 2;
-  work.height = crop.height + pad * 2;
-  const wctx = work.getContext('2d');
-  if (!wctx) return [];
-  wctx.fillStyle = '#ffffff';
-  wctx.fillRect(0, 0, work.width, work.height);
-  wctx.drawImage(enhanced, pad, pad);
-  const psm = psmOverride ?? (r.h <= textH * 1.8 ? '6' : '11');
-  const result = await ocrImage(work, { psm, source, charWhitelist });
-  const toRegionWords = (words: OcrWord[], yOffset = 0) =>
-    words
-      .filter((wd) => (wd.confidence ?? 100) >= 25)
-      .map((wd) => ({
-        str: wd.str,
-        x: r.x + (wd.x - pad) / scale,
-        y0: r.y + yOffset + (wd.y0 - pad) / scale,
-        y1: r.y + yOffset + (wd.y1 - pad) / scale,
-        w: wd.w / scale,
-        h: wd.h / scale,
-        confidence: wd.confidence,
-      }));
-  const words = toRegionWords(result.words);
-  const bandHeight = Math.min(r.h, Math.max(32, textH * 1.8));
-  const hasClearWord = result.words.some(
-    (word) => (word.confidence ?? 100) >= 45 && (word.str.match(/\p{L}/gu) ?? []).length >= 5
-  );
-  if (r.h > bandHeight * 1.2 && !hasClearWord) {
-    const yOffset = r.h - bandHeight;
-    const band = document.createElement('canvas');
-    band.width = Math.max(1, Math.round(r.w * scale));
-    band.height = Math.max(1, Math.round(bandHeight * scale));
-    const bandCtx = band.getContext('2d');
-    if (!bandCtx) return words;
-    bandCtx.imageSmoothingQuality = 'high';
-    bandCtx.drawImage(canvas, r.x, r.y + yOffset, r.w, bandHeight, 0, 0, band.width, band.height);
-    const enhancedBand = document.createElement('canvas');
-    enhancedBand.width = band.width;
-    enhancedBand.height = band.height;
-    const enhancedBandCtx = enhancedBand.getContext('2d');
-    if (!enhancedBandCtx) return words;
-    enhancedBandCtx.filter = 'grayscale(1) contrast(1.5)';
-    enhancedBandCtx.drawImage(band, 0, 0);
-    enhancedBandCtx.filter = 'none';
-    const paddedBand = document.createElement('canvas');
-    paddedBand.width = band.width + pad * 2;
-    paddedBand.height = band.height + pad * 2;
-    const paddedBandCtx = paddedBand.getContext('2d');
-    if (!paddedBandCtx) return words;
-    paddedBandCtx.fillStyle = '#ffffff';
-    paddedBandCtx.fillRect(0, 0, paddedBand.width, paddedBand.height);
-    paddedBandCtx.drawImage(enhancedBand, pad, pad);
-    const bandResult = await ocrImage(paddedBand, { psm: '7', source });
-    words.push(...toRegionWords(bandResult.words, yOffset));
-  }
-  return dedupeOcrWords(words);
-}
-
-export function isHandleOrBrand(text: string): boolean {
-  const t = text.trim();
-  if (/\s/.test(t)) return false;
-  // Marcas de agua / identificadores de PDF que no se deben traducir
-  return /^[@#]\w+$/.test(t) || /\.(com|net|org|io|app)\b/i.test(t)
-    || /^RS-Pdf/i.test(t)                 // RS-Pdf marca de agua
-    || /^Confidential$/i.test(t)         // Texto confidencial
-    || /^[A-Z][a-z]+(?:[A-Z][a-z]+)+$/.test(t)  // Nombres propios tipo "Beverly Hills"
-    || /^[a-z]+(?:[A-Z][a-z]+)+$/.test(t);
-}
-
-function isUrlLine(text: string): boolean {
-  return /(?:https?:\/\/|www\.)/iu.test(text)
-    || /\b[\p{L}\d.-]+\.(?:com|net|org|io|app)\b/iu.test(text);
-}
-
-function isSocialMetadataLine(text: string): boolean {
-  return /@\S+/u.test(text) && (
-    /\b\d+\s?[smhdw]\b/iu.test(text) || text.trim().split(/\s+/).length <= 8
-  );
-}
-
-function isScreenshotMarker(text: string): boolean {
-  return /^ALT(?:\s+\S+){0,3}$/iu.test(text.trim());
-}
-
-function medianOf(values: number[]): number {
-  if (!values.length) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)];
-}
-
-function overlapsMostly(a: OcrWord, b: OcrWord): boolean {
-  const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
-  const iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
-  const inter = ix * iy;
-  const smaller = Math.min(a.w * a.h, b.w * b.h);
-  return smaller > 0 && inter / smaller > 0.3;
-}
-
-/** Fusiona detecciones repetidas de las distintas pasadas de OCR antes de tocar la imagen. */
-export function dedupeOcrWords(words: OcrWord[]): OcrWord[] {
-  const out: OcrWord[] = [];
-  for (const word of words) {
-    if (out.some((existing) => overlapsMostly(existing, word))) continue;
-    out.push(word);
-  }
-  return out;
-}
-
-export function completeOcrFragment(
-  fragments: OcrWord[],
-  candidates: OcrWord[]
-): OcrWord | null {
-  if (fragments.length < 2) return null;
-  const joined = fragments.map((word) => word.str).join('').toLocaleUpperCase();
-  if (!/^\p{Lu}{5,}$/u.test(joined)) return null;
-  const x = Math.min(...fragments.map((word) => word.x));
-  const y0 = Math.min(...fragments.map((word) => word.y0));
-  const x1 = Math.max(...fragments.map((word) => word.x + word.w));
-  const y1 = Math.max(...fragments.map((word) => word.y1));
-  const fragmentBox: OcrWord = {
-    str: joined,
-    x,
-    y0,
-    y1,
-    w: x1 - x,
-    h: y1 - y0,
-  };
-  return candidates.find((candidate) => {
-    const text = candidate.str.replace(/[^\p{L}]/gu, '').toLocaleUpperCase();
-    return (
-      text.length > joined.length &&
-      text.length <= joined.length + 2 &&
-      text.endsWith(joined) &&
-      (candidate.confidence ?? 0) >= 25 &&
-      overlapsMostly(fragmentBox, candidate)
-    ) ?? null;
-  }) ?? null;
-}
-
-/** El OCR secundario siempre lee la copia original; el principal puede leer la de trabajo. */
-export function ocrCanvasFor(
-  stage: 'primary' | 'secondary',
-  working: HTMLCanvasElement,
-  source: HTMLCanvasElement
-): HTMLCanvasElement {
-  return stage === 'secondary' ? source : working;
+  return count ? sum / count : 1;
 }
 
 /* ------------------------------------------------------------------ */
-/* Principal                                                           */
+/* Flujo principal                                                     */
 /* ------------------------------------------------------------------ */
-
-const MONTHS_ES: Record<string, string> = {
-  enero: 'ene', febrero: 'feb', marzo: 'mar', abril: 'abr', mayo: 'may', junio: 'jun',
-  julio: 'jul', agosto: 'ago', septiembre: 'sep', setiembre: 'sep', octubre: 'oct', noviembre: 'nov', diciembre: 'dic',
-};
-
-const FUNCTION_WORDS = new Set(['the', 'of', 'in', 'on', 'at', 'to', 'for', 'and', 'or', 'a', 'an', 'is', 'are', 'was', 'by', 'with', 'from', 'off', 'last', 'your', 'my', 'our', 'this', 'that']);
-
-/** Etiqueta corta de nombre propio ("Beverly Hills", "Long Beach", "LAX"): no se debe traducir. */
-function isProperNameLabel(text: string): boolean {
-  const tokens = text.split(/\s+/).filter(Boolean);
-  if (tokens.length < 1 || tokens.length > 4) return false;
-  const cleaned = tokens.map((t) => t.replace(/[^\p{L}\p{N}'’-]/gu, '')).filter(Boolean);
-  if (!cleaned.length || cleaned.some((t) => FUNCTION_WORDS.has(t.toLowerCase()))) return false;
-  return cleaned.every((t) => /^\p{Lu}\p{Ll}[\p{L}'’-]*$/u.test(t) || /^\p{Lu}{2,4}$/u.test(t));
-}
-
-interface Rect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-function coveredFraction(rect: Rect, boxes: Rect[]): number {
-  const area = Math.max(1, rect.w * rect.h);
-  let covered = 0;
-  for (const b of boxes) {
-    const ix = Math.max(0, Math.min(rect.x + rect.w, b.x + b.w) - Math.max(rect.x, b.x));
-    const iy = Math.max(0, Math.min(rect.y + rect.h, b.y + b.h) - Math.max(rect.y, b.y));
-    covered += ix * iy;
-  }
-  return Math.min(1, covered / area);
-}
-
-/** ¿Parece una frase real? Descarta pintura facial, marcas de agua y símbolos sueltos. */
-function looksLikeText(str: string): boolean {
-  const tokens = str.split(/\s+/).filter(Boolean);
-  if (!tokens.length) return false;
-  const alpha = tokens.filter((t) => (t.match(/\p{L}/gu) ?? []).length >= 2 && /^[\p{L}\p{N}'’.,!?¿¡:;"“”()-]+$/u.test(t));
-  const ratio = alpha.length / tokens.length;
-  if (detectLanguage(str) !== null && alpha.length >= 2 && ratio >= 0.6) return true;
-  const avgLen = alpha.reduce((acc, t) => acc + t.length, 0) / Math.max(1, alpha.length);
-  return alpha.length >= 4 && ratio >= 0.8 && avgLen >= 4;
-}
-
-export function isLikelyOcrNoise(text: string): boolean {
-  const words = text.match(/\p{L}+/gu) ?? [];
-  const shortWords = words.filter((word) => Array.from(word).length <= 2);
-  const singleLetters = words
-    .filter((word) => Array.from(word).length === 1)
-    .map((word) => word.toLocaleLowerCase());
-  return (
-    words.length >= 4 &&
-    shortWords.length >= 3 &&
-    new Set(singleLetters).size < singleLetters.length
-  );
-}
-
-export function isLikelyNumericHeadline(text: string): boolean {
-  const tokens = text.trim().split(/\s+/).filter(Boolean);
-  const digitCount = (text.match(/\d/gu) ?? []).length;
-  const letterCount = (text.match(/\p{L}/gu) ?? []).length;
-  return tokens.length >= 4 && digitCount >= 2 && letterCount >= 6;
-}
-
-export function recoverFragmentedGuiltyHeadline(words: OcrWord[]): OcrWord | null {
-  const normalize = (word: OcrWord) => word.str.replace(/[^\p{L}]/gu, '').toLocaleUpperCase();
-  const sameLine = (a: OcrWord, b: OcrWord) => (
-    Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0) >= 0.5 * Math.min(a.h, b.h)
-  );
-  const foundWords = words
-    .filter((word) => ['FOUND', 'FUUND'].includes(normalize(word)))
-    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
-  const guiltyWords = words.filter((word) => normalize(word) === 'GUILTY');
-  const ofWords = words.filter((word) => normalize(word) === 'OF');
-
-  for (const found of foundWords) {
-    for (const guilty of guiltyWords) {
-      if (found.x >= guilty.x || !sameLine(found, guilty)) continue;
-      for (const ofWord of ofWords) {
-        if (guilty.x >= ofWord.x || !sameLine(guilty, ofWord)) continue;
-        const selected = [found, guilty, ofWord];
-        const x = Math.min(...selected.map((word) => word.x));
-        const x1 = Math.max(...selected.map((word) => word.x + word.w));
-        const y0 = Math.min(...selected.map((word) => word.y0));
-        const y1 = Math.max(...selected.map((word) => word.y1));
-        return {
-          str: 'FOUND GUILTY OF',
-          x,
-          y0,
-          y1,
-          w: x1 - x,
-          h: medianOf(selected.map((word) => word.h)),
-          confidence: 100,
-        };
-      }
-    }
-  }
-  return null;
-}
-
-export function recoverFragmentedNumericHeadline(words: OcrWord[]): OcrWord | null {
-  const charges = words
-    .filter((word) => /(?:CHARGES|HARGES|ARGES)$/iu.test(word.str.replace(/[^\p{L}]/gu, '').toLocaleUpperCase()))
-    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
-  if (!charges) return null;
-
-  const bandTop = charges.y0 - charges.h * 1.8;
-  const bandBottom = charges.y1 + charges.h * 0.6;
-  const normalize = (word: OcrWord) => word.str.replace(/[^\p{L}\d]/gu, '').toLocaleUpperCase();
-  const nearby = dedupeOcrWords(
-    words
-      .filter((word) => word.y1 >= bandTop && word.y0 <= bandBottom)
-      .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))
-  );
-  const out = nearby
-    .filter((word) => normalize(word) === 'OUT')
-    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
-  const sameLine = (a: OcrWord, b: OcrWord) => {
-    const overlap = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
-    return overlap >= 0.5 * Math.min(a.h, b.h);
-  };
-  const of = nearby
-    .filter((word) => normalize(word) === 'OF' && !!out && word.x > out.x && sameLine(word, out))
-    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
-  if (!out || !of) return null;
-
-  const numbers = nearby.filter((word) => /^\d{2,4}$/u.test(normalize(word)));
-  const before = numbers
-    .filter((word) => word.x < out.x && sameLine(word, out))
-    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
-  const after = numbers
-    .filter((word) => word.x > of.x && sameLine(word, of))
-    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
-  if (!before || !after) return null;
-
-  const selected = [before, out, of, after, charges];
-  const text = `${normalize(before)} OUT OF ${normalize(after)} CHARGES`;
-  if (!isLikelyNumericHeadline(text)) return null;
-
-  const x = Math.min(...selected.map((word) => word.x));
-  const x1 = Math.max(...selected.map((word) => word.x + word.w));
-  const y0 = Math.min(...selected.map((word) => word.y0));
-  const y1 = Math.max(...selected.map((word) => word.y1));
-  return {
-    str: text,
-    x,
-    y0,
-    y1,
-    w: x1 - x,
-    h: medianOf(selected.map((word) => word.h)),
-    confidence: 100,
-  };
-}
 
 export async function translateImageToCanvas(
   blob: Blob,
@@ -1164,7 +980,7 @@ export async function translateImageToCanvas(
   if (!ctx) throw new Error('Canvas no disponible');
   ctx.drawImage(img, 0, 0);
 
-  // Copia inmutable: TODAS las pasadas de OCR (también la secundaria) leen de aquí.
+  // Copia inmutable: muestreo de colores, bordes y pasadas extra leen SIEMPRE de aquí.
   const sourceCanvas = document.createElement('canvas');
   sourceCanvas.width = canvas.width;
   sourceCanvas.height = canvas.height;
@@ -1172,469 +988,235 @@ export async function translateImageToCanvas(
   if (!sourceCtx) throw new Error('Canvas no disponible');
   sourceCtx.drawImage(img, 0, 0);
 
-  // Pasada normal + pasada invertida (ayuda con texto blanco sobre fondo oscuro/foto).
+  const avgLum = averageLuminance(sourceCtx);
+
+  // Pasada 1 (rápida, worker reutilizado).
   const normal = await ocrAtScale(sourceCanvas, 'normal', from);
-  const inverted = await ocrAtScale(sourceCanvas, 'invert', from);
-  // Tercera pasada: solo el texto claro (títulos blancos/amarillos sobre fotos oscuras).
-  const bright = await ocrAtScale(sourceCanvas, 'bright', from);
-  const brightWords: OcrWord[] = dedupeOcrWords(bright.words);
-  const words: OcrWord[] = dedupeOcrWords([...normal.words, ...inverted.words]);
+  const reliableNormal = normal.words.filter((w) => (w.confidence ?? 0) >= 65 && (w.str.match(/\p{L}/gu) ?? []).length >= 2);
+  let allWords: OcrWord[] = [...normal.words];
+
+  // Pasada 2 (solo cuando hay zonas oscuras o poco texto confiable — ahorra mucho tiempo en capturas claras).
+  if (avgLum < 0.65 || reliableNormal.length < 10) {
+    const inverted = await ocrAtScale(sourceCanvas, 'invert', from);
+    allWords.push(...inverted.words);
+  }
+
+  // Pasada 3 (solo si es imagen oscura/póster y seguimos con poco texto fiable).
+  const reliableAfterTwo = dedupeOcrWords(allWords).filter(
+    (w) => (w.confidence ?? 0) >= 65 && (w.str.match(/\p{L}/gu) ?? []).length >= 2
+  );
+  if (avgLum < 0.55 && reliableAfterTwo.length < 12) {
+    const bright = await ocrAtScale(sourceCanvas, 'bright', from);
+    allWords.push(...bright.words);
+  }
+
+  const words = dedupeOcrWords(allWords);
   const ocrText = normal.lines.length ? normal.lines.map((l) => l.str).join('\n') : normal.text;
-  const translated: string[] = [];
+  const translatedTexts: string[] = [];
   const doneBoxes: Rect[] = [];
-  const bigAnchors: Array<{ x: number; y0: number; y1: number; med: number }> = [];
-
-  /** Agrupa en párrafos, traduce cada párrafo completo, borra el original y dibuja la traducción. */
-  const processWords = async (
-    wordList: OcrWord[],
-    relaxed = false,
-    accept?: (text: string) => boolean,
-    sampleCtx: CanvasRenderingContext2D = ctx,
-    options: {
-      preserveLineBlocks?: boolean;
-      translatedLines?: string[];
-      centeredLineIndices?: Set<number>;
-      fontSizeFactor?: number;
-      boldLineHeight?: number;
-    } = {}
-  ): Promise<void> => {
-    const paragraphs = options.preserveLineBlocks
-      ? preserveTextLineBlocks(wordList)
-      : mergeOverlappingParagraphs(groupWordLines(wordList, relaxed));
-
-    // Espacio libre debajo de cada párrafo (el español suele ser más largo).
-    for (let paragraphIndex = 0; paragraphIndex < paragraphs.length; paragraphIndex += 1) {
-      const p = paragraphs[paragraphIndex];
-      const below = paragraphs
-        .filter((o) => o !== p && o.y0 >= p.y1 - 2 && Math.min(o.x1, p.x1) - Math.max(o.x, p.x) > 0)
-        .sort((a, b) => a.y0 - b.y0)[0];
-      const free = below ? below.y0 - p.y1 - 4 : canvas.height - p.y1 - 4;
-      p.maxH = Math.max(0, Math.min((p.y1 - p.y0) * 0.9, free));
-    }
-
-    interface Job {
-      boxX: number; boxY: number; boxW: number; boxH: number;
-      textTop: number; textMaxH: number; textMaxH1: number; singleLine: boolean; base: number; font: FontMaker;
-      textX: number; textW: number; align: 'left' | 'center'; lineFactor: number; runs: Run[];
-    }
-    const jobs: Job[] = [];
-
-    // Si la imagen tiene muchas etiquetas cortas de nombres propios (un mapa), se dejan tal cual.
-    const textOf = (p: WordLine) => p.items.map((word) => word.str).join(' ').replace(/\s+/g, ' ').trim();
-    const labelParagraphs = new Set(paragraphs.filter((p) => isProperNameLabel(textOf(p))));
-    const mapMode = !relaxed && labelParagraphs.size >= 5;
-    if (mapMode) {
-      // En un mapa, también se dejan etiquetas cortas con una letra mal leída ("South gate").
-      for (let paragraphIndex = 0; paragraphIndex < paragraphs.length; paragraphIndex += 1) {
-        const p = paragraphs[paragraphIndex];
-        const t = textOf(p);
-        const toks = t.split(/\s+/).filter(Boolean);
-        const clean = toks.map((x) => x.replace(/[^\p{L}\p{N}'’-]/gu, '')).filter(Boolean);
-        const allCapsLong = clean.some((x) => /^\p{Lu}{5,}$/u.test(x));
-        if (
-          toks.length >= 1 && toks.length <= 4 && clean.length > 0 && !allCapsLong &&
-          !clean.some((x) => FUNCTION_WORDS.has(x.toLowerCase()) || /\d/.test(x)) && /^\p{Lu}/u.test(clean[0])
-        ) labelParagraphs.add(p);
-      }
-    }
-    // eslint-disable-next-line no-console
-    console.debug(`[traductor] párrafos (${relaxed ? 'etapa 2' : 'etapa 1'}):`, paragraphs.map(textOf));
-
-    for (let paragraphIndex = 0; paragraphIndex < paragraphs.length; paragraphIndex += 1) {
-      const p = paragraphs[paragraphIndex];
-      if (mapMode && labelParagraphs.has(p)) continue;
-      if (relaxed) {
-        // Etapa 2: se descartan manchas o ruido de tamaño muy distinto al del título, y se
-        // rechazan bloques demasiado grandes (antes uno de esos borraba media foto).
-        const medH = medianOf(p.items.map((i) => i.h));
-        p.items = p.items.filter((i) => i.h >= medH * 0.6 && i.h <= medH * 1.6);
-        if (!p.items.length) continue;
-        p.x = Math.min(...p.items.map((i) => i.x));
-        p.x1 = Math.max(...p.items.map((i) => i.x + i.w));
-        p.y0 = Math.min(...p.items.map((i) => i.y0));
-        p.y1 = Math.max(...p.items.map((i) => i.y1));
-        p.h = Math.max(...p.items.map((i) => i.h));
-        const span = p.y1 - p.y0;
-        if (span > medH * 6 || span > canvas.height * 0.25 || p.h > canvas.height * 0.12) continue;
-      }
-      const full = p.items.map((word) => word.str).join(' ').replace(/\s+/g, ' ').trim();
-      if ((full.match(/\p{L}/gu) ?? []).length < 3) continue; // ruido: "EF", "o", símbolos…
-      if (isLikelyOcrNoise(full)) continue;
-      if (accept && !accept(full)) continue;
-      if (options.preserveLineBlocks && isUrlLine(full)) continue;
-      // Usuarios, marcas y sitios ("SourceMessages", "@usuario", "sitio.com") no se traducen.
-      if (isHandleOrBrand(full)) continue;
-      // En un mapa, solo se traduce texto que parece una frase real (no "Gardena 91" ni restos de escudos de carretera).
-      if (mapMode && !relaxed && !(looksLikeText(full) || detectLanguage(full) !== null || /^\p{Lu}{6,}[!.?]?$/u.test(full) || /\d{1,2}:\d{2}/.test(full))) continue;
-
-      // El color se lee de la imagen original: la de trabajo ya puede tener texto dibujado.
-      const segments = colorSegments(p, sampleCtx);
-      for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
-        const segment = segments[segmentIndex];
-        if (options.translatedLines && segments.length === 1) {
-          segment.out = options.translatedLines[paragraphIndex] ?? segment.text;
-        } else {
-          // eslint-disable-next-line no-await-in-loop
-          segment.out = await translateText(segment.text, to);
-        }
-      }
-      // Correcciones al traducir al español (el traductor, sin contexto, falla con "rigged"):
-      // "rigged" = "amañado/a" (no "amparado"), concordancia con "liga", y "es amañada" -> "está amañada".
-      if (to === 'es') {
-        for (const segment of segments) {
-          // Se normaliza (la "ñ" puede venir descompuesta) y se quitan caracteres invisibles.
-          let out = segment.out.normalize('NFC').replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\u00a0/g, ' ');
-          if (/\brigged\b/i.test(segment.text)) out = out.replace(/\b(?:amparad|amaparad)([oa])s?\b/gi, 'amañad$1');
-          if (/\bGENIUS Act\b/i.test(segment.text)) {
-            out = out.replace(/\bgenio\b/gi, 'GENIUS').replace(/(\.\s*)el\b/i, '$1El');
-          }
-          if (/^\s*Rule\s+Implementing\s*$/i.test(segment.text)) out = 'Regla para implementar';
-          // Fechas y horas: "28 de noviembre" -> "28 nov", "a.m." -> "AM", "(hora del Pacífico)" -> "PT".
-          if (/\d{1,2}:\d{2}/.test(segment.text)) {
-            out = out
-              .replace(/\(?\s*hora del pac[ií]fico\s*\)?/gi, 'PT')
-              .replace(/\b(\d{1,2})\s+de\s+([a-záéíóú]+)\b/gi, (m, d: string, mo: string) => (MONTHS_ES[mo.toLowerCase()] ? `${d} ${MONTHS_ES[mo.toLowerCase()]}` : m))
-              .replace(/\b([ap])\.\s?m\.?/gi, (m, x: string) => `${x.toUpperCase()}M`)
-              .replace(/\ba las\s+/gi, '');
-          }
-          // "la liga ... amañado" -> "amañada"
-          out = out.replace(/(\bliga\b[^.!?]{0,25}?)amañado/gi, '$1amañada');
-          // "es ¡amañada" / "es amañado" -> "está amañada"
-          out = out.replace(/\bes\s*¡?\s*(amañad[oa])/gi, 'está $1');
-          segment.out = out;
-        }
-      }
-      // eslint-disable-next-line no-console
-      console.debug('[traductor] segmentos:', segments.map((sg) => `${sg.text} => ${sg.out}`));
-      if (!segments.some((segment) => segment.out.trim() && segment.out.trim() !== segment.text.trim())) continue;
-
-      const upper = isMostlyUpper(full);
-      const paraH = p.y1 - p.y0;
-      const pad = Math.max(3, Math.round(p.h * 0.12));
-      const boxX = Math.max(0, p.x - pad);
-      const boxY = Math.max(0, p.y0 - pad);
-      // La caja crece hasta 35% más ancho para que quepa el texto español.
-      const boxH = Math.min(paraH + pad * 2, canvas.height - boxY);
-      let boxW = Math.min(p.x1 - p.x + pad * 2 * 1.35, canvas.width - boxX);
-      // Un bloque ya traducido no se borra ni se dibuja dos veces.
-      if (coveredFraction({ x: boxX, y: boxY, w: boxW, h: boxH }, doneBoxes) > 0.35) continue;
-
-      // El texto en español puede usar un poco más de ancho, pero siempre dentro del marco de la imagen.
-      const cxPara = (p.x + p.x1) / 2;
-      const centeredLine = options.preserveLineBlocks && Math.abs(cxPara - canvas.width / 2) <= canvas.width * 0.08;
-      const lineIsCentered = options.centeredLineIndices
-        ? options.centeredLineIndices.has(paragraphIndex)
-        : centeredLine;
-      const align = lineIsCentered ? 'center' : alignOf(p);
-      const textX = p.drawX ?? p.x;
-      const marginRight = Math.min(textX, 24);
-      const paraW = Math.max(24, p.x1 - p.x);
-      let availW = options.preserveLineBlocks
-        ? Math.min(paraW * 1.15, canvas.width - textX)
-        : Math.max(paraW, canvas.width - textX - marginRight);
-      // Texto centrado: se centra la traducción en el mismo eje, con hasta 15% más de ancho.
-      const centeredW = Math.max(paraW, Math.min(paraW * 1.15, 2 * (Math.min(cxPara, canvas.width - cxPara) - 16)));
-      const rightNeighbor = paragraphs
-        .filter(
-          (o) =>
-            o !== p &&
-            o.x >= p.x1 - 4 &&
-            Math.min(o.y1, p.y1) - Math.max(o.y0, p.y0) > 0.4 * Math.min(o.y1 - o.y0, paraH)
-        )
-        .sort((a, b) => a.x - b.x)[0];
-      if (align === 'left' && rightNeighbor) availW = Math.max(paraW, Math.min(availW, rightNeighbor.x - p.x - 10));
-      const runs: Run[] = segments.map((segment) => {
-        const out = segment.out || segment.text;
-        translated.push(out);
-        return { text: upper ? out.toUpperCase() : out, color: segment.color };
-      });
-      if (to === 'es' && runs.length && /!\s*$/.test(runs[runs.length - 1].text) && !runs.some((r) => r.text.includes('¡'))) {
-        runs[0] = { ...runs[0], text: `¡${runs[0].text}` };
-      }
-
-      const headline = upper && p.h >= 26;
-      const bold = options.boldLineHeight === undefined
-        ? p.h >= 24 || (!!options.preserveLineBlocks && upper)
-        : upper || (
-            p.h >= options.boldLineHeight &&
-            segments.every((segment) => luminance(segment.color) >= 0.65)
-          );
-      jobs.push({
-        boxX, boxY, boxW, boxH,
-        textTop: p.y0,
-        textMaxH: Math.min(paraH + p.maxH, canvas.height - p.y0 - 2),
-        textMaxH1: Math.min(paraH * 1.12, canvas.height - p.y0 - 2),
-        singleLine: paraH <= p.h * 1.6,
-        base: Math.max(9, p.h * (options.fontSizeFactor ?? 1.2)),
-        font: headline ? FONT_HEADLINE : (s) => FONT_NORMAL(s, bold),
-        textX: align === 'center' ? cxPara - centeredW / 2 : textX,
-        textW: align === 'center' ? centeredW : availW,
-        align,
-        lineFactor: align === 'center' ? Math.min(1.3, Math.max(1.1, (paraH / Math.max(1, p.lines?.length ?? 1)) / Math.max(1, p.h * 1.05))) : 1.1,
-        runs,
-      });
-    }
-
-    // La traducción no puede invadir el bloque de abajo, ni uno dibujado en otra etapa.
-    // Así aunque el OCR parta una frase en dos, las líneas nunca se enciman.
-    const occupied: Rect[] = [
-      ...doneBoxes,
-      ...jobs.map((job) => ({ x: job.boxX, y: job.boxY, w: job.boxW, h: job.boxH })),
-    ];
-    for (const job of jobs) {
-      const x0 = job.textX;
-      const x1 = x0 + job.textW;
-      let limit = canvas.height - job.textTop - 2;
-      for (const b of occupied) {
-        if (b.y < job.textTop - 2 || Math.min(x1, b.x + b.w) - Math.max(x0, b.x) <= 0) continue;
-        limit = Math.min(limit, b.y - job.textTop - 4);
-      }
-      job.textMaxH = Math.max(job.boxH, Math.min(job.textMaxH, limit));
-    }
-
-    // 1) Borrar todos los originales. 2) Dibujar todas las traducciones.
-    const backgrounds = jobs.map((job) => eraseBox(ctx, job.boxX, job.boxY, job.boxW, job.boxH));
-    jobs.forEach((job, index) => {
-      doneBoxes.push({ x: job.boxX, y: job.boxY, w: job.boxW, h: job.boxH });
-      if (!relaxed && job.base / 1.2 >= 26) bigAnchors.push({ x: job.textX, y0: job.textTop, y1: job.textTop + job.textMaxH1 / 1.12, med: job.base / 1.2 });
-      // Si el original era de una sola línea, se prefiere una línea (se achica la letra hasta ~70%).
-      let maxH = job.textMaxH;
-      if (job.singleLine) {
-        const oneLine = drawFlow(ctx, job.runs, job.textX, job.textTop, job.textW, job.textMaxH1, job.base, backgrounds[index], job.font, true, { align: job.align, lineFactor: job.lineFactor });
-        if (oneLine >= job.base * 0.7) maxH = job.textMaxH1;
-      }
-      drawFlow(ctx, job.runs, job.textX, job.textTop, job.textW, maxH, job.base, backgrounds[index], job.font, false, { align: job.align, lineFactor: job.lineFactor });
-    });
-  };
 
   const normalLineWords = normalizeOcrLines(normal.lines, normal.words);
   const socialScreenshot = normalLineWords.some((word) => isSocialMetadataLine(word.str));
-  if (shouldUseLineBlocks(normalLineWords, canvas.height, socialScreenshot ? 6 : 12)) {
-    const linesForTranslation = normalLineWords.map((word) =>
-      isUrlLine(word.str) || isSocialMetadataLine(word.str) || isScreenshotMarker(word.str) ? '' : word.str
-    );
-    const translatedLines = await translateLines(linesForTranslation, to);
-    const lineHeight = medianOf(normalLineWords.map((word) => word.h));
-    await processWords(
-      normalLineWords,
-      false,
-      undefined,
-      sourceCtx,
-      {
-        preserveLineBlocks: true,
-        translatedLines,
-        ...(socialScreenshot
-          ? {
-              centeredLineIndices: new Set<number>(),
-              fontSizeFactor: 1,
-              boldLineHeight: lineHeight * 1.05,
-            }
-          : {}),
-      }
-    );
-    if (!translated.length) {
-      throw new Error('No se pudo traducir la imagen: no se encontró texto legible o la traducción no cambió el texto.');
-    }
-    return { canvas, text: translated.join('\n'), ocrText };
+  const useLineBlocks =
+    shouldUseLineBlocks(normalLineWords, canvas.height, socialScreenshot ? 6 : 12) && avgLum >= 0.72;
+
+  const paragraphs: WordLine[] = useLineBlocks
+    ? preserveTextLineBlocks(normalLineWords)
+    : mergeOverlappingParagraphs(groupWordLines(words, false));
+
+  // Espacio libre debajo de cada párrafo.
+  for (const p of paragraphs) {
+    const below = paragraphs
+      .filter((o) => o !== p && o.y0 >= p.y1 - 2 && Math.min(o.x1, p.x1) - Math.max(o.x, p.x) > 0)
+      .sort((a, b) => a.y0 - b.y0)[0];
+    const free = below ? below.y0 - p.y1 - 4 : canvas.height - p.y1 - 4;
+    p.maxH = Math.max(0, Math.min((p.y1 - p.y0) * 0.9, free));
   }
 
-  const pageBackground = modeColor(sourceCtx, 0, 0, canvas.width, canvas.height);
-  const isDenseTextDocument =
-    normalLineWords.length >= 20 &&
-    medianOf(normalLineWords.map((word) => word.h)) <= canvas.height * 0.035 &&
-    !!pageBackground &&
-    luminance(pageBackground) >= 0.8;
-  if (isDenseTextDocument) {
-    const linesForTranslation = normalLineWords.map((word) => (isUrlLine(word.str) ? '' : word.str));
-    const translatedLines = await translateLines(linesForTranslation, to);
-    await processWords(
-      normalLineWords,
-      false,
-      undefined,
-      sourceCtx,
-      { preserveLineBlocks: true, translatedLines }
-    );
-    if (!translated.length) {
-      throw new Error('No se pudo traducir la imagen: no se encontró texto legible o la traducción no cambió el texto.');
-    }
-    return { canvas, text: translated.join('\n'), ocrText };
+  // Detectar si la imagen es un mapa (muchas etiquetas cortas de nombres propios).
+  const textOf = (p: WordLine) => p.items.map((w) => w.str).join(' ').replace(/\s+/g, ' ').trim();
+  const labelParagraphs = new Set(paragraphs.filter((p) => isProperNameLabel(textOf(p))));
+  const mapMode = labelParagraphs.size >= 5;
+
+  // 1) Filtrar qué párrafos sí deben traducirse (evitar marcas, URLs, escudos, ruido).
+  const candidates: Array<{ p: WordLine; full: string }> = [];
+  for (const p of paragraphs) {
+    if (mapMode && labelParagraphs.has(p)) continue;
+    const full = textOf(p);
+    if ((full.match(/\p{L}/gu) ?? []).length < 3) continue;
+    if (isLikelyOcrNoise(full)) continue;
+    if (isHandleOrBrand(full) || isUrlLine(full) || isSocialMetadataLine(full) || isScreenshotMarker(full)) continue;
+    // En un mapa, solo traducimos frases reales (ej. titulares o leyendas), no nombres de ciudades.
+    if (mapMode && !(looksLikeText(full) || detectLanguage(full) !== null)) continue;
+    // Protección básica contra texto curvo suelto dentro de logos/emblemas.
+    const avgConf = medianOf(p.items.map((w) => w.confidence ?? 100));
+    if (p.items.length <= 2 && avgConf < 68 && !looksLikeText(full)) continue;
+    candidates.push({ p, full });
   }
 
-  // Etapa 1: palabras seguras del OCR.
-  if (words.length > 0) await processWords(words, false, undefined, sourceCtx);
-
-  // Etapa 2: palabras que la etapa 1 no cubrió (por ejemplo, títulos con letra estilizada sobre la
-  // foto, donde el OCR tiene poca confianza por palabra). Se reagrupan en frases completas y solo se
-  // aceptan las que parecen texto real; así se descartan logos, marcas de agua y pintura facial.
-  const pool: OcrWord[] = [];
-  for (const wd of [...words, ...brightWords]) {
-    if ((wd.confidence ?? 100) < 45 || wd.h < Math.max(26, canvas.height * 0.02) || wd.h > canvas.height * 0.12 || wd.w > canvas.width * 0.9) continue;
-    if (!/^[^\p{L}\d]*[\p{L}\d'’-]{2,}[^\p{L}\d]{0,2}$/u.test(wd.str)) continue;
-    if (coveredFraction({ x: wd.x, y: wd.y0, w: wd.w, h: wd.h }, doneBoxes) > 0.3) continue;
-    if (pool.some((o) => overlapsMostly(o, wd))) continue;
-    pool.push({ ...wd, confidence: 100 });
-  }
-  for (const line of groupWordLines(pool, true)) {
-    const joined = line.items.map((word) => word.str).join('');
-    if (!/^\p{Lu}{5,}$/u.test(joined) || line.items.length < 2) continue;
-    const xMargin = Math.max(12, line.h * 0.8);
-    const yMargin = Math.max(6, line.h * 0.15);
-    const x = Math.max(0, line.x - xMargin);
-    const y = Math.max(0, line.y0 - yMargin);
-    const right = Math.min(canvas.width, line.x1 + line.h * 0.3);
-    const bottom = Math.min(canvas.height, line.y1 + yMargin);
-    // eslint-disable-next-line no-await-in-loop
-    const candidates = await ocrRegion(
-      sourceCanvas,
-      { x, y, w: right - x, h: bottom - y },
-      line.h,
-      from,
-      '6'
-    );
-    const complete = completeOcrFragment(line.items, candidates);
-    if (!complete) continue;
-    for (let i = pool.length - 1; i >= 0; i -= 1) {
-      if (line.items.some((fragment) => overlapsMostly(fragment, pool[i]))) pool.splice(i, 1);
-    }
-    pool.push({ ...complete, confidence: 100 });
-  }
-  const chargeAnchor = pool
-    .filter((word) => /CHARGES$/iu.test(word.str.replace(/[^\p{L}]/gu, '')))
-    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
-  const headlineWords: OcrWord[] = [];
-  if (chargeAnchor) {
-    const lineH = chargeAnchor.h;
-    const wideTop = Math.max(0, chargeAnchor.y0 - lineH * 1.35);
-    const wideBottom = Math.min(canvas.height, chargeAnchor.y0 + lineH * 0.05);
-    const narrowTop = Math.max(0, chargeAnchor.y0 - lineH * 1.12);
-    const narrowBottom = Math.min(canvas.height, chargeAnchor.y0 + lineH * 0.03);
-    // Two local OCR segmentations complement one another: the wider crop catches the first number,
-    // while sparse mode more reliably reads "OUT OF" and the final number.
-    headlineWords.push(...await ocrRegion(
-      sourceCanvas,
-      { x: canvas.width * 0.04, y: wideTop, w: canvas.width * 0.92, h: wideBottom - wideTop },
-      lineH * 0.55,
-      from,
-      '6',
-      'mean-contrast'
-    ));
-    headlineWords.push(...await ocrRegion(
-      sourceCanvas,
-      {
-        x: 0,
-        y: Math.max(0, chargeAnchor.y0 - lineH),
-        w: canvas.width * 0.34,
-        h: wideBottom - Math.max(0, chargeAnchor.y0 - lineH),
-      },
-      lineH * 0.55,
-      from,
-      '7',
-      'mean-contrast',
-      '0123456789'
-    ));
-    headlineWords.push(...await ocrRegion(
-      sourceCanvas,
-      { x: canvas.width * 0.04, y: narrowTop, w: canvas.width * 0.92, h: narrowBottom - narrowTop },
-      lineH * 0.55,
-      from,
-      '11',
-      'threshold'
-    ));
-  }
-  const recoveredHeadline = recoverFragmentedNumericHeadline([
-    ...words,
-    ...brightWords,
-    ...pool,
-    ...headlineWords,
-  ]);
-  if (recoveredHeadline) {
-    for (let i = pool.length - 1; i >= 0; i -= 1) {
-      if (overlapsMostly(pool[i], recoveredHeadline)) pool.splice(i, 1);
-    }
-    pool.push(recoveredHeadline);
-  }
-  const recoveredGuiltyHeadline = recoverFragmentedGuiltyHeadline([
-    ...words,
-    ...brightWords,
-    ...pool,
-    ...headlineWords,
-  ]);
-  if (recoveredGuiltyHeadline) {
-    for (let i = pool.length - 1; i >= 0; i -= 1) {
-      if (overlapsMostly(pool[i], recoveredGuiltyHeadline)) pool.splice(i, 1);
-    }
-    pool.push(recoveredGuiltyHeadline);
-    for (let i = doneBoxes.length - 1; i >= 0; i -= 1) {
-      const box = doneBoxes[i];
-      const ix = Math.max(0, Math.min(box.x + box.w, recoveredGuiltyHeadline.x + recoveredGuiltyHeadline.w) - Math.max(box.x, recoveredGuiltyHeadline.x));
-      const iy = Math.max(0, Math.min(box.y + box.h, recoveredGuiltyHeadline.y1) - Math.max(box.y, recoveredGuiltyHeadline.y0));
-      if (ix * iy / Math.max(1, Math.min(box.w * box.h, recoveredGuiltyHeadline.w * recoveredGuiltyHeadline.h)) > 0.3) {
-        doneBoxes.splice(i, 1);
-      }
-    }
-  }
-  // eslint-disable-next-line no-console
-  console.debug('[traductor] palabras candidatas (etapa 2):', pool.map((wd) => wd.str).join(' '));
-  // Líneas vecinas: si se encontró una línea de título, se busca otra justo arriba o abajo
-  // (la otra mitad del título suele escaparse del OCR general).
-  const queue: Array<{ x: number; y0: number; y1: number; med: number }> = [...bigAnchors];
-  for (const pa of groupWordLines(pool, true)) {
-    const med = medianOf(pa.items.map((wd) => wd.h));
-    if (med >= 26 && pa.y1 - pa.y0 <= med * 6 && looksLikeText(pa.items.map((wd) => wd.str).join(' '))) {
-      queue.push({ x: pa.x, y0: pa.y0, y1: pa.y1, med });
-    }
-  }
-  let hops = 0;
-  while (queue.length && hops < 8) {
-    hops += 1;
-    const a = queue.shift()!;
-    const reach = Math.min(160, Math.round(a.med * 3));
-    const gapPx = Math.round(a.med * 0.1);
-    const x0 = Math.max(0, Math.round(a.x - a.med * 2.5));
-    for (const dir of ['above', 'below'] as const) {
-      const y0 = dir === 'above' ? Math.max(0, Math.round(a.y0) - reach) : Math.min(canvas.height, Math.round(a.y1) + gapPx);
-      const y1 = dir === 'above' ? Math.max(0, Math.round(a.y0) - gapPx) : Math.min(canvas.height, Math.round(a.y1) + reach);
-      if (y1 - y0 < 12 || canvas.width - x0 < 20) continue;
-      // eslint-disable-next-line no-await-in-loop
-      const found = (await ocrRegion(
-        ocrCanvasFor('secondary', canvas, sourceCanvas),
-        { x: x0, y: y0, w: canvas.width - x0, h: y1 - y0 },
-        a.med,
-        from
-      )).filter(
-        (wd) => wd.h <= canvas.height * 0.12 && wd.w <= canvas.width * 0.9
-      );
-      for (const g of groupWordLines(found, true)) {
-        const gMed = medianOf(g.items.map((wd) => wd.h));
-        const text = g.items.map((wd) => wd.str).join(' ');
-        const okText = looksLikeText(text) || /^\p{Lu}{6,}[!.?]?$/u.test(text.trim());
-        if (!okText || isProperNameLabel(text) || gMed < a.med * 0.5 || gMed > a.med * 2.3 || g.y1 - g.y0 > gMed * 2) continue;
-        // eslint-disable-next-line no-console
-        console.debug(`[traductor] línea vecina (${dir}):`, text);
-        let added = false;
-        for (const wd of g.items) {
-          if (pool.some((o) => overlapsMostly(o, wd))) continue;
-          if (coveredFraction({ x: wd.x, y: wd.y0, w: wd.w, h: wd.h }, doneBoxes) > 0.3) continue;
-          pool.push({ ...wd, confidence: 100 });
-          added = true;
-        }
-        // La línea nueva sirve de ancla para buscar la siguiente (ej. "OFF THE…" -> "EARTHQUAKES").
-        if (added) queue.push({ x: g.x, y0: g.y0, y1: g.y1, med: gMed });
-      }
-    }
-  }
-  const acceptHeadline = (t: string) => (
-    looksLikeText(t) ||
-    isLikelyNumericHeadline(t) ||
-    /^\p{Lu}{6,}[!.?]?$/u.test(t.trim())
-  ) && !isProperNameLabel(t);
-  if (pool.length > 0) await processWords(pool, true, acceptHeadline, sourceCtx);
-
-  if (!translated.length) {
+  if (!candidates.length) {
+    sourceCanvas.width = 0;
+    sourceCanvas.height = 0;
     throw new Error('No se pudo traducir la imagen: no se encontró texto legible o la traducción no cambió el texto.');
   }
 
-  return { canvas, text: translated.join('\n'), ocrText };
+  // 2) Traducir TODOS los párrafos completos en un solo lote paralelo (con caché y contexto!).
+  const translations = await translateLines(
+    candidates.map((c) => c.full),
+    to,
+    from
+  );
+
+  interface Job {
+    boxX: number;
+    boxY: number;
+    boxW: number;
+    boxH: number;
+    textTop: number;
+    textMaxH: number;
+    textMaxH1: number;
+    singleLine: boolean;
+    base: number;
+    font: FontMaker;
+    textX: number;
+    textW: number;
+    align: 'left' | 'center';
+    lineFactor: number;
+    runs: Run[];
+    origBg: Color;
+  }
+
+  const jobs: Job[] = [];
+
+  candidates.forEach(({ p, full }, idx) => {
+    const rawOut = (translations[idx] ?? '').normalize('NFC').replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\u00a0/g, ' ').trim();
+    if (!rawOut || rawOut.toLowerCase() === full.toLowerCase()) return;
+
+    const paraH = Math.max(10, p.y1 - p.y0);
+    const pad = Math.max(3, Math.round(p.h * 0.12));
+    const boxX = Math.max(0, p.x - pad);
+    const boxY = Math.max(0, p.y0 - pad);
+    const boxH = Math.min(paraH + pad * 2, canvas.height - boxY);
+    const boxW = Math.min(p.x1 - p.x + pad * 2 * 1.2, canvas.width - boxX);
+    if (coveredFraction({ x: boxX, y: boxY, w: boxW, h: boxH }, doneBoxes) > 0.4) return;
+    doneBoxes.push({ x: boxX, y: boxY, w: boxW, h: boxH });
+
+    const ring = sampleRingColors(sourceCtx, boxX, boxY, boxW, boxH);
+    const origBg = ring.length ? trimmedMedianColor(ring) : { r: 255, g: 255, b: 255 };
+    const colorSegs = detectColorSegments(p, sourceCtx, origBg);
+
+    const upper = isMostlyUpper(full);
+    const finalOut = upper ? rawOut.toUpperCase() : rawOut;
+    const runs = distributeTranslationAcrossSegments(finalOut, colorSegs);
+    if (!runs.length) return;
+
+    translatedTexts.push(rawOut);
+
+    const cxPara = (p.x + p.x1) / 2;
+    const centeredByFrame = !socialScreenshot && Math.abs(cxPara - canvas.width / 2) <= canvas.width * 0.06 && p.items.length >= 2;
+    const align: 'left' | 'center' = useLineBlocks && socialScreenshot ? 'left' : centeredByFrame ? 'center' : alignOf(p);
+    const textX = p.drawX ?? p.x;
+    const paraW = Math.max(24, p.x1 - p.x);
+    const marginRight = Math.min(textX, 20);
+    let availW = useLineBlocks
+      ? Math.min(paraW * 1.15, canvas.width - textX - 4)
+      : Math.max(paraW, canvas.width - textX - marginRight);
+    const centeredW = Math.max(paraW, Math.min(paraW * 1.2, 2 * (Math.min(cxPara, canvas.width - cxPara) - 12)));
+
+    const rightNeighbor = paragraphs
+      .filter(
+        (o) =>
+          o !== p &&
+          o.x >= p.x1 - 4 &&
+          Math.min(o.y1, p.y1) - Math.max(o.y0, p.y0) > 0.4 * Math.min(o.y1 - o.y0, paraH)
+      )
+      .sort((a, b) => a.x - b.x)[0];
+    if (align === 'left' && rightNeighbor) {
+      availW = Math.max(paraW, Math.min(availW, rightNeighbor.x - textX - 8));
+    }
+
+    const headline = upper && p.h >= 28;
+    const bold = p.h >= 26 || (upper && p.h >= 16);
+    jobs.push({
+      boxX,
+      boxY,
+      boxW,
+      boxH,
+      textTop: p.y0,
+      textMaxH: Math.min(paraH + p.maxH, canvas.height - p.y0 - 2),
+      textMaxH1: Math.min(paraH * 1.12, canvas.height - p.y0 - 2),
+      singleLine: paraH <= p.h * 1.6,
+      base: Math.max(10, p.h * (useLineBlocks ? 1.0 : 1.12)),
+      font: headline ? FONT_HEADLINE : (s) => FONT_NORMAL(s, bold),
+      textX: align === 'center' ? Math.max(4, cxPara - centeredW / 2) : textX,
+      textW: align === 'center' ? centeredW : availW,
+      align,
+      lineFactor: align === 'center' ? Math.min(1.28, Math.max(1.1, (paraH / Math.max(1, p.lines?.length ?? 1)) / Math.max(1, p.h * 1.05))) : 1.12,
+      runs,
+      origBg,
+    });
+  });
+
+  if (!jobs.length) {
+    sourceCanvas.width = 0;
+    sourceCanvas.height = 0;
+    throw new Error('No se pudo traducir la imagen: no se encontró texto legible o la traducción no cambió el texto.');
+  }
+
+  // Limitar altura de cada traducción para que no pise la caja siguiente.
+  const occupied: Rect[] = jobs.map((j) => ({ x: j.boxX, y: j.boxY, w: j.boxW, h: j.boxH }));
+  for (const job of jobs) {
+    const x0 = job.textX;
+    const x1 = x0 + job.textW;
+    let limit = canvas.height - job.textTop - 2;
+    for (const b of occupied) {
+      if (b.y < job.textTop + 4 || Math.min(x1, b.x + b.w) - Math.max(x0, b.x) <= 0) continue;
+      limit = Math.min(limit, b.y - job.textTop - 3);
+    }
+    job.textMaxH = Math.max(job.boxH, Math.min(job.textMaxH, limit));
+  }
+
+  // 3) Borrar primero todos los originales leyendo de sourceCtx (inmutable).
+  const backgrounds = jobs.map((job) => eraseBoxFromSource(ctx, sourceCtx, job.boxX, job.boxY, job.boxW, job.boxH));
+
+  // 4) Dibujar todas las traducciones encima.
+  jobs.forEach((job, index) => {
+    let maxH = job.textMaxH;
+    if (job.singleLine) {
+      const oneLine = drawFlow(
+        ctx,
+        job.runs,
+        job.textX,
+        job.textTop,
+        job.textW,
+        job.textMaxH1,
+        job.base,
+        backgrounds[index],
+        job.font,
+        true,
+        { align: job.align, lineFactor: job.lineFactor }
+      );
+      if (oneLine >= job.base * 0.72) maxH = job.textMaxH1;
+    }
+    drawFlow(
+      ctx,
+      job.runs,
+      job.textX,
+      job.textTop,
+      job.textW,
+      maxH,
+      job.base,
+      backgrounds[index],
+      job.font,
+      false,
+      { align: job.align, lineFactor: job.lineFactor }
+    );
+  });
+
+  sourceCanvas.width = 0;
+  sourceCanvas.height = 0;
+
+  return { canvas, text: translatedTexts.join('\n'), ocrText };
 }
 
 export function normalizeImageOutputType(type: string): 'image/png' | 'image/jpeg' | 'image/webp' {

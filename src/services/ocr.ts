@@ -1,4 +1,4 @@
-import { createWorker } from 'tesseract.js';
+import { createWorker, type Worker } from 'tesseract.js';
 
 const TESSERACT_LANGS: Record<string, string> = {
   es: 'spa', en: 'eng', fr: 'fra', de: 'deu', it: 'ita', pt: 'por',
@@ -30,7 +30,7 @@ export interface OcrLine {
   h: number;
 }
 
-/** Palabra con posición: permite conservar el color de cada etiqueta. */
+/** Palabra con posición: permite conservar el color y detectar alineación. */
 export interface OcrWord {
   str: string;
   x: number;
@@ -47,6 +47,54 @@ export interface OcrResult {
   words: OcrWord[];
 }
 
+/* ------------------------------------------------------------------ */
+/* Pool de Workers de Tesseract (reutiliza instancias entre pasadas)   */
+/* ------------------------------------------------------------------ */
+
+const workerPool = new Map<string, Promise<Worker>>();
+const workerQueues = new Map<string, Promise<unknown>>();
+
+function getPooledWorker(langs: string[]): { key: string; promise: Promise<Worker> } {
+  const key = langs.join('+');
+  let promise = workerPool.get(key);
+  if (!promise) {
+    promise = createWorker(langs).catch((err) => {
+      workerPool.delete(key);
+      throw err;
+    });
+    workerPool.set(key, promise);
+  }
+  return { key, promise };
+}
+
+/** Ejecuta tareas sobre el mismo Worker de forma serializada para evitar condiciones de carrera. */
+function runSerialized<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const prev = workerQueues.get(key) ?? Promise.resolve();
+  const next = prev.then(task, task);
+  workerQueues.set(
+    key,
+    next.catch(() => undefined)
+  );
+  return next;
+}
+
+/** Libera todos los Workers en caché (útil para tests o al cerrar). */
+export async function terminateOcrWorkers(): Promise<void> {
+  const entries = Array.from(workerPool.values());
+  workerPool.clear();
+  workerQueues.clear();
+  await Promise.all(
+    entries.map(async (p) => {
+      try {
+        const w = await p;
+        await w.terminate();
+      } catch {
+        // Ignorar errores al cerrar workers fallidos.
+      }
+    })
+  );
+}
+
 /** Convierte la imagen a Blob; tesseract.js acepta mejor blob/DataURL en navegador. */
 function toBlob(image: Blob | HTMLCanvasElement): Promise<Blob> {
   return image instanceof Blob
@@ -60,17 +108,21 @@ export async function ocrImage(
   image: Blob | HTMLCanvasElement,
   options?: { psm?: string; source?: string; charWhitelist?: string }
 ): Promise<OcrResult> {
-  const worker = await createWorker(ocrLanguages(options?.source ?? 'auto'));
-  try {
-    // psm '6' = un bloque de texto; ayuda con títulos de una o dos líneas.
-    if (options?.psm || options?.charWhitelist) {
-      await worker.setParameters({
-        ...(options.psm ? { tessedit_pageseg_mode: options.psm } : {}),
-        ...(options.charWhitelist ? { tessedit_char_whitelist: options.charWhitelist } : {}),
-      } as never);
-    }
+  const langs = ocrLanguages(options?.source ?? 'auto');
+  const { key, promise } = getPooledWorker(langs);
+  const blob = await toBlob(image);
+
+  return runSerialized(key, async () => {
+    const worker = await promise;
+    // Restablece los parámetros en cada llamada porque el worker se reutiliza.
+    const params: Record<string, string> = {
+      tessedit_pageseg_mode: options?.psm ?? '3',
+      tessedit_char_whitelist: options?.charWhitelist ?? '',
+    };
+    await worker.setParameters(params as never);
+
     // En v7 hay que pedir explícitamente los bloques para obtener posiciones.
-    const { data } = await worker.recognize(await toBlob(image), {}, { text: true, blocks: true });
+    const { data } = await worker.recognize(blob, {}, { text: true, blocks: true });
     const lines: OcrLine[] = [];
     const words: OcrWord[] = [];
     for (const block of data.blocks ?? []) {
@@ -108,7 +160,5 @@ export async function ocrImage(
       }
     }
     return { text: data.text ?? '', lines, words };
-  } finally {
-    await worker.terminate();
-  }
+  });
 }

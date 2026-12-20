@@ -1,6 +1,16 @@
 # Changelog — PDF Image Translator Windows
 
-Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V9**. `package.json` mantiene `0.4.23` solo por requisito técnico de npm.
+Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V10** (`package.json`: `0.5.0`).
+
+## V10 — PDF vectorial real, imágenes con contexto completo y OCR más rápido (2026-12-19)
+
+- **PDF vectorial real (no rasterizado a imagen)**: `pdf-generate.ts` ahora carga el PDF original con `pdf-lib` y conserva intactos vectores, tablas, imágenes y enlaces, ocultando solo las líneas traducidas con su color de fondo real y dibujando encima texto vectorial seleccionable y buscable con `StandardFonts` (normal, negrita, cursiva, serif y mono). Los caracteres fuera de WinAnsi (chino, japonés, coreano, árabe, ruso, polaco, turco) usan un recorte PNG de alta resolución solo para ese bloque.
+- **Agrupación de párrafos y OCR en PDFs escaneados**: `pdf-render.ts` agrupa renglones contiguos en párrafos completos para traducir con contexto gramatical, detecta el tamaño real desde la matriz `transform`, detecta negrita/cursiva/serif y aplica OCR local automáticamente solo si una página no tiene capa de texto.
+- **Traducción de imágenes sin «Spanglish»**: `image-translate.ts` traduce siempre la oración/párrafo completo **antes** de repartir la traducción entre segmentos de color (evita casos como «Seguir the dinero» o «Compré» sin contexto).
+- **Borrado limpio y protección de logos**: el muestreo de fondo y tinta lee siempre desde la copia inmutable `sourceCtx`; en fondos lisos usa relleno sólido, en degradados usa gradiente suave y en fotos/mapas complejos aplica una tarjeta translúcida redondeada (estilo Google Translate) en lugar de barras borrosas. Se añade soporte de contorno (`strokeText`) para titulares de póster y se eliminan los parches específicos de imágenes concretas.
+- **Mucho más rápido**: `ocr.ts` implementa un pool de Workers de Tesseract reutilizable entre pasadas y las pasadas `invert`/`bright` solo se ejecutan cuando la imagen es oscura o el OCR inicial encontró poco texto.
+- **Traductor mejorado**: `translate.ts` añade caché en memoria, deduplicación de cadenas repetidas, protección de URLs/`@usuarios`, timeouts en los 3 proveedores y soporte real del idioma de origen (`fromLang`) tanto en PDF como en imágenes.
+- **UI y limpieza**: versión centralizada en `src/version.ts` (`V10`), `package.json` actualizado a `0.5.0`, soporte de filtro `webp` al guardar en Electron, corrección de clase visual `.dragging`, eliminación de archivos muertos (`src/App.zip`, `src/services/pdf-text.ts`) y pruebas unitarias nuevas para `translate.ts` y el motor vectorial de PDF.
 
 ## V9 — Alineación de capturas y protección del logo (2026-12-10)
 

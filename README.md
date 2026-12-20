@@ -1,11 +1,11 @@
 # PDF Image Translator
 
-Versión actual: **V9** (historial en [CHANGELOG.md](CHANGELOG.md)).
+Versión actual: **V10** (`package.json` `0.5.0`, historial en [CHANGELOG.md](CHANGELOG.md)).
 
-App de escritorio (Windows, via Electron) que traduce textos de PDF e imágenes manteniendo el formato original.
+App de escritorio (Windows, via Electron) que traduce textos de PDF e imágenes manteniendo el formato original, **100 % gratuita** y sin API keys obligatorias.
 
-- **PDF**: extrae el texto de cada página con `pdf.js` y lo traduce; genera un PDF nuevo con el texto traducido (páginas del mismo tamaño).
-- **Imagen**: reconoce el texto con OCR (`tesseract.js`), lo traduce y lo dibuja en la imagen (manteniendo el tipo de imagen original).
+- **PDF**: conserva el PDF original intacto como **documento vectorial real (texto seleccionable y buscable)**, agrupa párrafos para traducir con contexto, respeta peso normal/negrita/cursiva y aplica OCR local automático solo en páginas escaneadas.
+- **Imagen**: reconoce texto con OCR local (`tesseract.js` con pool de Workers reutilizable), traduce párrafos completos antes de recolorear para evitar traducciones partidas, y limpia fondos sin generar borrones.
 
 ## Requisitos
 
