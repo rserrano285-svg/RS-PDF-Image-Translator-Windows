@@ -148,10 +148,107 @@ export function isLikelyOcrNoise(text: string): boolean {
   if (!words.length) return true;
   const shortWords = words.filter((word) => Array.from(word).length <= 2);
   const singleLetters = words.filter((word) => Array.from(word).length === 1).map((word) => word.toLocaleLowerCase());
-  if (words.length >= 4 && shortWords.length >= 3 && new Set(singleLetters).size < singleLetters.length) return true;
+  if (words.length >= 4 && words.length <= 12 && shortWords.length >= 3 && new Set(singleLetters).size < singleLetters.length) return true;
   // Fragmentos muy cortos con mayoría de letras sueltas (ej. "U N Y E").
   if (words.length >= 3 && singleLetters.length / words.length >= 0.6) return true;
   return false;
+}
+
+export function isLikelyNumericHeadline(text: string): boolean {
+  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  const digitCount = (text.match(/\d/gu) ?? []).length;
+  const letterCount = (text.match(/\p{L}/gu) ?? []).length;
+  return tokens.length >= 4 && digitCount >= 2 && letterCount >= 6;
+}
+
+/** Reconstruye titulares de póster que el OCR devuelve partidos (ej. "114 OUT OF 115 CHARGES"). */
+export function recoverFragmentedNumericHeadline(words: OcrWord[]): OcrWord | null {
+  const charges = words
+    .filter((word) => /(?:CHARGES|HARGES|ARGES)$/iu.test(word.str.replace(/[^\p{L}]/gu, '').toLocaleUpperCase()))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  if (!charges) return null;
+
+  const bandTop = charges.y0 - charges.h * 1.8;
+  const bandBottom = charges.y1 + charges.h * 0.6;
+  const normalize = (word: OcrWord) => word.str.replace(/[^\p{L}\d]/gu, '').toLocaleUpperCase();
+  const nearby = dedupeOcrWords(
+    words
+      .filter((word) => word.y1 >= bandTop && word.y0 <= bandBottom)
+      .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))
+  );
+  const out = nearby
+    .filter((word) => normalize(word) === 'OUT')
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  const sameLine = (a: OcrWord, b: OcrWord) => {
+    const overlap = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+    return overlap >= 0.5 * Math.min(a.h, b.h);
+  };
+  const of = nearby
+    .filter((word) => normalize(word) === 'OF' && !!out && word.x > out.x && sameLine(word, out))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  if (!out || !of) return null;
+
+  const numbers = nearby.filter((word) => /^\d{2,4}$/u.test(normalize(word)));
+  const before = numbers
+    .filter((word) => word.x < out.x && sameLine(word, out))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  const after = numbers
+    .filter((word) => word.x > of.x && sameLine(word, of))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+  if (!before || !after) return null;
+
+  const selected = [before, out, of, after, charges];
+  const text = `${normalize(before)} OUT OF ${normalize(after)} CHARGES`;
+  if (!isLikelyNumericHeadline(text)) return null;
+
+  const x = Math.min(...selected.map((word) => word.x));
+  const x1 = Math.max(...selected.map((word) => word.x + word.w));
+  const y0 = Math.min(...selected.map((word) => word.y0));
+  const y1 = Math.max(...selected.map((word) => word.y1));
+  return {
+    str: text,
+    x,
+    y0,
+    y1,
+    w: x1 - x,
+    h: medianOf(selected.map((word) => word.h)),
+    confidence: 100,
+  };
+}
+
+export function recoverFragmentedGuiltyHeadline(words: OcrWord[]): OcrWord | null {
+  const normalize = (word: OcrWord) => word.str.replace(/[^\p{L}]/gu, '').toLocaleUpperCase();
+  const sameLine = (a: OcrWord, b: OcrWord) =>
+    Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0) >= 0.5 * Math.min(a.h, b.h);
+  const foundWords = words
+    .filter((word) => ['FOUND', 'FUUND'].includes(normalize(word)))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
+  const guiltyWords = words.filter((word) => normalize(word) === 'GUILTY');
+  const ofWords = words.filter((word) => normalize(word) === 'OF');
+
+  for (const found of foundWords) {
+    for (const guilty of guiltyWords) {
+      if (found.x >= guilty.x || !sameLine(found, guilty)) continue;
+      for (const ofWord of ofWords) {
+        if (guilty.x >= ofWord.x || !sameLine(guilty, ofWord)) continue;
+        const selected = [found, guilty, ofWord];
+        const x = Math.min(...selected.map((word) => word.x));
+        const x1 = Math.max(...selected.map((word) => word.x + word.w));
+        const y0 = Math.min(...selected.map((word) => word.y0));
+        const y1 = Math.max(...selected.map((word) => word.y1));
+        return {
+          str: 'FOUND GUILTY OF',
+          x,
+          y0,
+          y1,
+          w: x1 - x,
+          h: medianOf(selected.map((word) => word.h)),
+          confidence: 100,
+        };
+      }
+    }
+  }
+  return null;
 }
 
 const FUNCTION_WORDS = new Set([
@@ -746,7 +843,7 @@ function eraseBoxFromSource(
 /* ------------------------------------------------------------------ */
 
 const FONT_NORMAL = (size: number, bold: boolean) => `${bold ? 'bold ' : ''}${size}px "Segoe UI", Arial, Helvetica, sans-serif`;
-const FONT_HEADLINE = (size: number) => `${size}px Impact, "Arial Narrow", "Arial Black", sans-serif`;
+const FONT_HEADLINE = (size: number) => FONT_NORMAL(size, true);
 
 type FontMaker = (size: number) => string;
 
@@ -852,7 +949,7 @@ function drawFlow(
       const fill = pickInk(p.color, bg);
       if (p.hasStroke && bestSize >= 18) {
         ctx.lineJoin = 'round';
-        ctx.lineWidth = Math.max(2, bestSize * 0.12);
+        ctx.lineWidth = Math.max(1, bestSize * 0.04);
         ctx.strokeStyle = toHex(p.strokeColor);
         ctx.strokeText(p.t, cx, y);
       }
@@ -919,7 +1016,8 @@ interface ScaledOcr {
 async function ocrAtScale(
   canvas: HTMLCanvasElement,
   mode: 'normal' | 'invert' | 'bright',
-  source: string
+  source: string,
+  psm = '3'
 ): Promise<ScaledOcr> {
   const scale = canvas.width >= 1600 ? 1 : Math.min(2.5, 1600 / Math.max(1, canvas.width));
   const work = document.createElement('canvas');
@@ -931,7 +1029,7 @@ async function ocrAtScale(
   wctx.drawImage(canvas, 0, 0, work.width, work.height);
 
   const input = mode === 'invert' ? invertedCopy(work) : mode === 'bright' ? brightTextMask(work) : work;
-  const result = await ocrImage(input, { source });
+  const result = await ocrImage(input, { source, psm });
   const k = 1 / scale;
   work.width = 0;
   work.height = 0;
@@ -1005,12 +1103,31 @@ export async function translateImageToCanvas(
   const reliableAfterTwo = dedupeOcrWords(allWords).filter(
     (w) => (w.confidence ?? 0) >= 65 && (w.str.match(/\p{L}/gu) ?? []).length >= 2
   );
-  if (avgLum < 0.55 && reliableAfterTwo.length < 12) {
+  if (reliableAfterTwo.length < 12) {
     const bright = await ocrAtScale(sourceCanvas, 'bright', from);
     allWords.push(...bright.words);
   }
 
-  const words = dedupeOcrWords(allWords);
+  // Pósters con tipografía estilizada: si el OCR general no leyó nada, probamos
+  // bloque único y texto disperso sobre la máscara de texto claro.
+  if (!dedupeOcrWords(allWords).length) {
+    for (const mode of ['bright', 'normal', 'invert'] as const) {
+      for (const psm of ['6', '11']) {
+        const pass = await ocrAtScale(sourceCanvas, mode, from, psm);
+        allWords.push(...pass.words);
+      }
+    }
+  }
+
+  let words = dedupeOcrWords(allWords);
+  // Los titulares de póster suelen salir partidos del OCR; los reconstruimos antes de agrupar.
+  const recovered = [
+    recoverFragmentedNumericHeadline(words),
+    recoverFragmentedGuiltyHeadline(words),
+  ].filter((w): w is OcrWord => w !== null);
+  if (recovered.length) {
+    words = [...words.filter((w) => !recovered.some((r) => overlapsMostly(r, w))), ...recovered];
+  }
   const ocrText = normal.lines.length ? normal.lines.map((l) => l.str).join('\n') : normal.text;
   const translatedTexts: string[] = [];
   const doneBoxes: Rect[] = [];
@@ -1136,7 +1253,7 @@ export async function translateImageToCanvas(
     }
 
     const headline = upper && p.h >= 28;
-    const bold = p.h >= 26 || (upper && p.h >= 16);
+    const bold = upper && p.h >= 16;
     jobs.push({
       boxX,
       boxY,

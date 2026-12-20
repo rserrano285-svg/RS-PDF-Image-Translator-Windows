@@ -132,6 +132,10 @@ export default function App() {
   const translateTimerRef = useRef<number | null>(null);
   const latestLangsRef = useRef<{ to: Lang; from: string }>({ to: 'es', from: 'auto' });
   const [dragging, setDragging] = useState(false);
+  const [aiEnabled, setAiEnabled] = useState(() => localStorage.getItem('pdftranslator:geminiEnabled') === '1');
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem('pdftranslator:geminiKey') || '');
+  const [aiProvider, setAiProvider] = useState(() => localStorage.getItem('pdftranslator:aiProvider') || 'gemini');
+  const [accountId, setAccountId] = useState(() => localStorage.getItem('pdftranslator:cfAccount') || '');
 
   useEffect(() => {
     latestLangsRef.current = { to: toLang, from: fromLang };
@@ -407,8 +411,24 @@ export default function App() {
     setWarning('');
     setMessage('Reconociendo y traduciendo el texto de la imagen…');
     try {
-      const { translateImageToCanvas, canvasToBlob } = await import('./services/image-translate');
-      const { canvas, text } = await translateImageToCanvas(fileToTranslate, targetLang, sourceLang);
+      const { canvasToBlob } = await import('./services/image-translate');
+      let canvas: HTMLCanvasElement;
+      let text: string;
+      if (aiEnabled && apiKey.trim()) {
+        setMessage('Traduciendo con IA…');
+        if (aiProvider === 'cloudflare') {
+          const { translateImageWithCloudflare } = await import('./services/cloudflare-image-edit');
+          ({ canvas, text } = await translateImageWithCloudflare(
+            fileToTranslate, sourceLang, targetLang, apiKey.trim(), accountId.trim()
+          ));
+        } else {
+          const { translateImageWithGemini } = await import('./services/gemini-vision');
+          ({ canvas, text } = await translateImageWithGemini(fileToTranslate, sourceLang, targetLang, apiKey.trim()));
+        }
+      } else {
+        const { translateImageToCanvas } = await import('./services/image-translate');
+        ({ canvas, text } = await translateImageToCanvas(fileToTranslate, targetLang, sourceLang));
+      }
       if (!text.trim()) {
         setWarning('No se encontró texto que traducir en la imagen.');
         setStatus('idle');
@@ -536,6 +556,60 @@ export default function App() {
             ))}
           </select>
         </div>
+
+        {kind === 'image' && (
+          <div className="ai-row">
+            <label className="ai-toggle">
+              <input
+                type="checkbox"
+                checked={aiEnabled}
+                onChange={(e) => {
+                  setAiEnabled(e.target.checked);
+                  localStorage.setItem('pdftranslator:geminiEnabled', e.target.checked ? '1' : '0');
+                }}
+              />
+              Usar IA para pósters y texto estilizado
+            </label>
+            {aiEnabled && (
+              <select
+                className="api-key"
+                value={aiProvider}
+                onChange={(e) => {
+                  setAiProvider(e.target.value);
+                  localStorage.setItem('pdftranslator:aiProvider', e.target.value);
+                }}
+              >
+                <option value="gemini">Google Gemini (puede agotar cuota gratuita)</option>
+                <option value="cloudflare">Cloudflare Workers AI (cuota diaria gratuita)</option>
+              </select>
+            )}
+            {aiEnabled && (
+              <input
+                className="api-key"
+                type="password"
+                placeholder={aiProvider === 'cloudflare' ? 'API token de Cloudflare' : 'API key de Gemini'}
+                value={apiKey}
+                onChange={(e) => {
+                  setApiKey(e.target.value);
+                  localStorage.setItem('pdftranslator:geminiKey', e.target.value);
+                }}
+              />
+            )}
+            {aiEnabled && aiProvider === 'cloudflare' && (
+              <input
+                className="api-key"
+                type="text"
+                placeholder="Account ID de Cloudflare"
+                value={accountId}
+                onChange={(e) => {
+                  setAccountId(e.target.value);
+                  localStorage.setItem('pdftranslator:cfAccount', e.target.value);
+                }}
+              />
+            )}
+            {aiEnabled && <span className="ai-note">Al traducir, la imagen se envía a {aiProvider === 'cloudflare' ? 'Cloudflare' : 'Google'}. Sin credenciales se usa el lector local.</span>}
+          </div>
+        )}
 
         {status === 'busy' && (
           <>

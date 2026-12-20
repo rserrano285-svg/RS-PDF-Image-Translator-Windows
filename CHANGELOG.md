@@ -12,6 +12,15 @@ Convención de versiones RS App: cada cambio visible se etiqueta con una V y se 
 - **Traductor mejorado**: `translate.ts` añade caché en memoria, deduplicación de cadenas repetidas, protección de URLs/`@usuarios`, timeouts en los 3 proveedores y soporte real del idioma de origen (`fromLang`) tanto en PDF como en imágenes.
 - **UI y limpieza**: versión centralizada en `src/version.ts` (`V10`), `package.json` actualizado a `0.5.0`, soporte de filtro `webp` al guardar en Electron, corrección de clase visual `.dragging`, eliminación de archivos muertos (`src/App.zip`, `src/services/pdf-text.ts`) y pruebas unitarias nuevas para `translate.ts` y el motor vectorial de PDF.
 
+## Mejora — Modo IA opcional para pósters (V10, 2026-12-19)
+
+- Nuevo servicio `gemini-vision.ts`: usa el modelo de **edición de imágenes** `gemini-nano-banana-2.1` para reemplazar el texto por su traducción conservando fondo, tipografía, colores, tamaños y posiciones (sin recuadros). Requiere API key y acceso al modelo en el tier de la cuenta.
+- Ajuste opcional en la UI: activar «Usar IA», elegir proveedor (Gemini o **Cloudflare Workers AI**) y pegar credenciales; se guardan solo en este equipo (`localStorage`). Sin credenciales se sigue usando el OCR local.
+- Cloudflare Workers AI usa `@cf/black-forest-labs/flux-2-klein-4b` (SDXL fue deprecado en 2026-11-20), con entrada multipart y reducción a 512 px; ofrece cuota diaria gratuita como alternativa cuando Gemini agota su cuota de imágenes.
+- Cuando el modo IA está activo, se dibuja la traducción sobre recuadros limpios, con contorno de texto reducido y sin forzar negrita.
+- El OCR local añade un fallback con otros modos de segmentación y ya no descarta frases con contracciones (`I'm`, `I'll`) como ruido.
+- Aviso de privacidad: con IA activa la imagen se envía a Google; sin IA nada sale del equipo.
+
 ## V9 — Alineación de capturas y protección del logo (2026-12-10)
 
 - Las capturas con muchas líneas se traducen renglón por renglón, aunque el OCR detecte menos de 20 líneas; se conserva el modo existente para páginas densas.

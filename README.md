@@ -5,7 +5,7 @@ Versión actual: **V10** (`package.json` `0.5.0`, historial en [CHANGELOG.md](CH
 App de escritorio (Windows, via Electron) que traduce textos de PDF e imágenes manteniendo el formato original, **100 % gratuita** y sin API keys obligatorias.
 
 - **PDF**: conserva el PDF original intacto como **documento vectorial real (texto seleccionable y buscable)**, agrupa párrafos para traducir con contexto, respeta peso normal/negrita/cursiva y aplica OCR local automático solo en páginas escaneadas.
-- **Imagen**: reconoce texto con OCR local (`tesseract.js` con pool de Workers reutilizable), traduce párrafos completos antes de recolorear para evitar traducciones partidas, y limpia fondos sin generar borrones.
+- **Imagen**: reconoce texto con OCR local (`tesseract.js` con pool de Workers reutilizable), traduce párrafos completos antes de recolorear para evitar traducciones partidas, y limpia fondos sin generar borrones. Para pósters con letras estilizadas hay un **modo IA opcional**: activa «Usar IA» y elige proveedor: **Google Gemini** (API key) o **Cloudflare Workers AI** (API token + Account ID, con cuota diaria gratuita). El modelo edita la imagen reemplazando el texto y conservando el fondo y el estilo originales. Sin credenciales todo sigue siendo local; con IA activa la imagen se envía al proveedor elegido.
 
 ## Requisitos
 

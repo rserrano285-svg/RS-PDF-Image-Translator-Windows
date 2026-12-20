@@ -9,9 +9,27 @@ import {
   shouldUseLineBlocks,
   normalizeImageOutputType,
   distributeTranslationAcrossSegments,
+  recoverFragmentedNumericHeadline,
+  recoverFragmentedGuiltyHeadline,
 } from './image-translate';
 
 jest.mock('tesseract.js', () => ({ createWorker: jest.fn() }));
+
+describe('recuperación de titulares fragmentados', () => {
+  it('reconstruye 114 OUT OF 115 CHARGES', () => {
+    const mk = (str: string, x: number) => ({ str, x, y0: 100, y1: 140, w: 40, h: 40, confidence: 80 });
+    const result = recoverFragmentedNumericHeadline([
+      mk('114', 10), mk('OUT', 60), mk('OF', 120), mk('115', 170), mk('CHARGES', 230),
+    ]);
+    expect(result?.str).toBe('114 OUT OF 115 CHARGES');
+  });
+
+  it('reconstruye FOUND GUILTY OF', () => {
+    const mk = (str: string, x: number) => ({ str, x, y0: 50, y1: 80, w: 50, h: 30, confidence: 80 });
+    const result = recoverFragmentedGuiltyHeadline([mk('FOUND', 10), mk('GUILTY', 80), mk('OF', 160)]);
+    expect(result?.str).toBe('FOUND GUILTY OF');
+  });
+});
 
 describe('deduplicación de detecciones', () => {
   it('elimina palabras repetidas conservando la de mayor confianza', () => {
