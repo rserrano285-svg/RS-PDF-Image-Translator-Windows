@@ -1,7 +1,7 @@
-import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist';
-
-// El worker se sirve desde public/ (CRA lo copia al build/dev server).
-GlobalWorkerOptions.workerSrc = new URL(`${process.env.PUBLIC_URL || '/'}pdf.worker.min.mjs`, window.location.href).href;
+import { getDocument } from 'pdfjs-dist';
+// El worker se incluye en el bundle: en la app empaquetada (file://) no se puede
+// cargar como módulo externo ni resolver PUBLIC_URL correctamente.
+import 'pdfjs-dist/build/pdf.worker.min.mjs';
 
 export interface RenderedTextItem {
   /** Texto de la línea completa (los fragmentos de pdf.js se unen). */
