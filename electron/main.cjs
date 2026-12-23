@@ -3,6 +3,8 @@
 const http = require('http');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
+const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 
@@ -60,6 +62,69 @@ ipcMain.handle('save-translated-file', async (event, payload) => {
   if (canceled || !filePath) return { canceled: true };
   await fs.promises.writeFile(filePath, Buffer.from(bytes || []));
   return { canceled: false, filePath };
+});
+
+// Traducción de imágenes con Google Lens (chrome-lens-py). Se ejecuta en el
+// proceso principal porque el renderer no puede lanzar procesos.
+const LENS_LANGS = new Set(['es', 'en', 'fr', 'de', 'it', 'pt', 'nl', 'pl', 'ru', 'zh', 'ja', 'ko', 'ar', 'tr']);
+
+function findLensScan() {
+  const pythonDir = path.join(process.env.APPDATA || '', 'Python');
+  if (fs.existsSync(pythonDir)) {
+    for (const entry of fs.readdirSync(pythonDir).sort().reverse()) {
+      if (!entry.startsWith('Python')) continue;
+      const candidate = path.join(pythonDir, entry, 'Scripts', 'lens_scan.exe');
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return 'lens_scan';
+}
+
+ipcMain.handle('lens-translate', async (event, payload) => {
+  const { bytes, to } = payload || {};
+  const lang = LENS_LANGS.has(to) ? to : 'es';
+  if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+    throw new Error('No se recibió ninguna imagen para traducir.');
+  }
+
+  const tmpDir = os.tmpdir();
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const inputPath = path.join(tmpDir, `pdit-in-${id}.png`);
+  const outputPath = path.join(tmpDir, `pdit-out-${id}.png`);
+
+  try {
+    await fs.promises.writeFile(inputPath, Buffer.from(bytes));
+    const { stdout, stderr } = await new Promise((resolve, reject) => {
+      const child = spawn(findLensScan(), [inputPath, '-t', lang, '-to', outputPath, '-q'], {
+        windowsHide: true,
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.stderr.on('data', (d) => { err += d; });
+      const timer = setTimeout(() => { child.kill(); reject(new Error('Google Lens tardó demasiado.')); }, 120000);
+      child.on('error', (e) => {
+        clearTimeout(timer);
+        reject(new Error('No se encontró lens_scan. Instala Python y chrome-lens-py (pip install chrome-lens-py).'));
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve({ stdout: out, stderr: err });
+        else reject(new Error((err || out || `Google Lens falló (código ${code}).`).trim()));
+      });
+    });
+
+    if (!fs.existsSync(outputPath)) {
+      throw new Error('Google Lens no devolvió la imagen traducida.');
+    }
+    const resultBytes = await fs.promises.readFile(outputPath);
+    return { bytes: new Uint8Array(resultBytes), text: stdout.trim() };
+  } finally {
+    await Promise.allSettled([
+      fs.promises.unlink(inputPath),
+      fs.promises.unlink(outputPath),
+    ]);
+  }
 });
 
 function createWindow(url) {

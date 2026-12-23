@@ -1,6 +1,13 @@
 # Changelog — PDF Image Translator Windows
 
-Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V5**. `package.json` mantiene `0.4.23` solo por requisito técnico de npm.
+Convención de versiones RS App: cada cambio visible se etiqueta con una V y se registra aquí. Versión visible actual: **V5** (`0.5.0` en `package.json`).
+
+## V5 — Motor Google Lens para imágenes y PDF (2026-12-23)
+
+- Imágenes y PDFs se traducen con **Google Lens** (`chrome-lens-py`) invocado desde el proceso principal de Electron por IPC; resuelve el texto sobre fondos complejos y titulares decorados donde el OCR local fallaba.
+- En PDFs, cada página renderizada pasa por Lens y se recompone el PDF con el mismo tamaño de página; funciona también con páginas escaneadas.
+- Requiere Python con `chrome-lens-py` e internet; las imágenes se envían a Google.
+- Repositorio consolidado en la raíz sin carpetas de versiones ni archivos de depuración sueltos.
 
 ## V5 — Formatos de salida seguros y repositorio consolidado (2026-12-09)
 

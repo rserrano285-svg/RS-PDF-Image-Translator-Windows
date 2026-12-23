@@ -1,12 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { Lang } from './services/translate';
-import type { RenderedPage } from './services/pdf-render';
 import type { TranslatedPage } from './services/pdf-generate';
 import { translatedPdfName, translatedImageName } from './services/output-format';
 import './App.css';
 
 const MAX_PAGES = 60;
-const CONCURRENT_PAGES = 4; // páginas traducidas en paralelo
 
 const LANGUAGES: { value: Lang; label: string }[] = [
   { value: 'es', label: 'Español' },
@@ -291,7 +289,7 @@ export default function App() {
     try {
       const { renderPdfPages } = await import('./services/pdf-render');
       const { generatePdf } = await import('./services/pdf-generate');
-      const { translateLines } = await import('./services/translate');
+      const { translateImageWithLens, blobToDataUrl } = await import('./services/lens-translate');
 
       const buf = await file.arrayBuffer();
       const pages = await renderPdfPages(buf);
@@ -302,42 +300,21 @@ export default function App() {
         setWarning(`El PDF tiene ${pages.length} páginas; se traducen las primeras ${MAX_PAGES}.`);
       }
 
-      // Traduce el texto de cada página (sin perder el formato: la imagen de la
-      // página original se conserva y solo se sustituyen las líneas traducidas).
-      // Se traducen varias páginas en paralelo para acelerar el proceso.
-      setMessage('Traduciendo páginas…');
-      const translatePage = async (page: RenderedPage): Promise<TranslatedPage> => {
-        const translated = await translateLines(
-          page.textItems.map((item) => item.str),
-          toLang
-        );
-        const items = page.textItems.flatMap((item, index) => {
-          const text = (translated[index] ?? '').trim();
-          // Si no cambió (ya estaba en el idioma destino) se deja el original.
-          if (!text || text === item.str.trim()) return [];
-          return [
-            {
-              str: text,
-              x: item.x,
-              y: item.y,
-              width: item.width,
-              maxWidth: item.maxWidth,
-              height: item.height,
-              background: item.background,
-              color: item.color,
-            },
-          ];
-        });
-        return { image: page.image, pageWidth: page.pageWidth, pageHeight: page.pageHeight, items };
-      };
-
+      // Cada página renderizada se traduce con Google Lens (Igual que las imágenes):
+      // funciona tanto con PDFs de texto como con páginas escaneadas o con fondos complejos.
       const translatedPages: TranslatedPage[] = [];
-      for (let i = 0; i < selected.length; i += CONCURRENT_PAGES) {
-        const batch = selected.slice(i, i + CONCURRENT_PAGES);
+      const texts: string[] = [];
+      for (let i = 0; i < selected.length; i += 1) {
+        const page = selected[i];
+        setMessage(`Traduciendo… ${i + 1}/${selected.length} páginas`);
         // eslint-disable-next-line no-await-in-loop
-        const batchResults = await Promise.all(batch.map((p) => translatePage(p)));
-        translatedPages.push(...batchResults);
-        setMessage(`Traduciendo… ${Math.min(i + batch.length, selected.length)}/${selected.length} páginas`);
+        const response = await fetch(page.image);
+        // eslint-disable-next-line no-await-in-loop
+        const { blob, text } = await translateImageWithLens(await response.blob(), toLang);
+        // eslint-disable-next-line no-await-in-loop
+        const image = await blobToDataUrl(blob);
+        translatedPages.push({ image, pageWidth: page.pageWidth, pageHeight: page.pageHeight, items: [] });
+        texts.push(text);
       }
 
       setMessage('Generando el PDF traducido…');
@@ -353,7 +330,7 @@ export default function App() {
         totalPages: pages.length,
         orientation:
           selected.length && selected[0].pageWidth >= selected[0].pageHeight ? 'landscape' : 'portrait',
-        texts: translatedPages.map((p) => p.items.map((i) => i.str).join('\n')),
+        texts,
         pageImages,
       });
       setMessage('');
@@ -369,16 +346,15 @@ export default function App() {
     const currentFile = fileToTranslate;
     setStatus('busy');
     setWarning('');
-    setMessage('Reconociendo y traduciendo el texto de la imagen…');
+    setMessage('Traduciendo la imagen con Google Lens…');
     try {
-      const { translateImageToCanvas, canvasToBlob } = await import('./services/image-translate');
-      const { canvas, text } = await translateImageToCanvas(currentFile, toLang, fromLang);
+      const { translateImageWithLens } = await import('./services/lens-translate');
+      const { blob, text } = await translateImageWithLens(currentFile, toLang);
       if (!text.trim()) {
         setWarning('No se encontró texto que traducir en la imagen.');
         setStatus('idle');
         return;
       }
-      const blob = await canvasToBlob(canvas, currentFile.type || 'image/png');
       const downloadName = translatedImageName(currentFile.name, blob.type);
       setResult({
         type: 'image',

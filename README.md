@@ -4,13 +4,14 @@ Versión actual: **V5** (historial en [CHANGELOG.md](CHANGELOG.md)).
 
 App de escritorio (Windows, via Electron) que traduce textos de PDF e imágenes manteniendo el formato original.
 
-- **PDF**: extrae el texto de cada página con `pdf.js` y lo traduce; genera un PDF nuevo con el texto traducido (páginas del mismo tamaño).
-- **Imagen**: reconoce el texto con OCR (`tesseract.js`), lo traduce y lo dibuja en la imagen (manteniendo el tipo de imagen original).
+- **PDF**: renderiza cada página y la traduce con Google Lens; genera un PDF nuevo con las páginas traducidas (del mismo tamaño).
+- **Imagen**: traduce la imagen completa con Google Lens y dibuja la traducción encima del original.
 
 ## Requisitos
 
 - Node.js v18 o superior (v26 confirmada).
 - Windows (el paquete de escritorio se construye con `electron-builder`).
+- Para traducir: **Python 3.9+** con `chrome-lens-py` (`pip install chrome-lens-py`) e **internet**. Las imágenes se envían a Google Lens.
 
 ## Instalación
 
@@ -51,10 +52,9 @@ npm test   # jest de CRA
 
 | Paquete | Uso |
 | --- | --- |
-| `pdfjs-dist` | Lectura y extracción de texto de PDF |
+| `pdfjs-dist` | Renderizado de páginas de PDF |
 | `pdf-lib` | Generación del PDF traducido |
-| `tesseract.js` | OCR del texto de las imágenes |
-| `@vitalets/google-translate-api` | Traducción (Google Translate) |
+| `chrome-lens-py` (Python) | OCR y traducción con Google Lens de imágenes y páginas |
 | `electron`, `electron-builder` | Empaquetado para escritorio |
 
 
